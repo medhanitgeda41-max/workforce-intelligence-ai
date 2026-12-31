@@ -1,0 +1,70 @@
+# Architecture
+
+```mermaid
+flowchart LR
+  UI[Next.js on Vercel] -->|HTTPS, signed token| API[FastAPI on Render]
+  API --> LG[LangGraph workflow]
+  LG --> T[Audited tools]
+  T --> PG[(Supabase PostgreSQL)]
+  LG -->|checkpoints| PG
+  PG -->|outbox| N[(Neo4j Aura)]
+  LG -->|wording and choice of extra checks| LLM[Language model]
+```
+
+## Workflow
+
+```mermaid
+flowchart TD
+  M[1 Monitoring] -->|no problem| E((End))
+  M --> S[2 Skills] & P[3 Productivity]
+  S & P --> F[4 Forecasting] --> O[5 Optimisation] --> R[6 Risk]
+  R -->|rule broken, up to 4 rounds| O
+  R --> A[7 Approval] --> W{Manager}
+  W -->|modify| O
+  W -->|reject| E
+  W -->|approve| X[8 Execution] --> V[9 Verification]
+  V -->|mismatch, up to 3 attempts| X
+  V -->|still wrong| H[Needs a person]
+  V --> L[10 Learning] --> E
+```
+
+Skills and Productivity run in parallel. State is a Pydantic model (`schemas.py`), stored in PostgreSQL after every step. After a restart the server continues unfinished runs from the last checkpoint, including a run whose decision was saved just before the server stopped.
+
+## Decisions worth knowing
+
+**Figures never come from the language model.** Metrics, forecasts, plans and costs are Python. The model writes explanations and may choose extra checks from a fixed list. If its text contains a number that is not in the supplied facts, the text is dropped and rule-based wording is used. The Agent Activity page shows which was used.
+
+**The optimiser and the validator are separate.** The optimiser is a mixed-integer programme (HiGHS). Its first solve uses the core rules. The Risk agent checks the result with its own code and returns the rule families that were broken, such as rest time; the next solve includes them. So the rejected first versions are real, not staged.
+
+**Approval is enforced in the database.** An approval stores a fingerprint of the exact plan. Execution reads the approval again, recalculates the fingerprint and refuses if anything differs. One decision per request and one execution record per change are unique constraints. A change is applied only if the roster is still in the state the manager saw.
+
+**Verification does not trust execution.** It reads the roster in a new read-only transaction and never looks at the execution log. The fault drill proves it: one write is dropped but logged as done.
+
+**The outcome can disagree with the forecast.** `world.py` holds the hidden demand process for the simulated week. Agents cannot import it as a tool; only the learning tool runs it. Three cases use the same work-queue calculation: predicted, simulated result, and no change.
+
+**Learning is limited and visible.** It can only move a department's forecast correction, by half of the measured error, between 0.8 and 1.25. Each change has a version and an audit entry.
+
+**The graph cannot lose data.** Writes go to an outbox in PostgreSQL first, then to Neo4j with `MERGE`. Every query is limited to one `project_id`. Employee nodes hold codes only: no names, no pay.
+
+## Formulas
+
+| Figure | Calculation |
+|---|---|
+| Staff needed on a shift | shift share × (forecast demand + backlog ÷ 10) ÷ (8 × 0.8125) |
+| Coverage | sum of min(needed, rostered) ÷ sum of needed, per shift |
+| Overtime | work left after rostered hours, limited to 2 h per person per day and 48 h per week |
+| Workload balance | 100 × (1 − Gini coefficient of team capacity use) |
+| Forecast | best of three methods by average error over four backtests; range from past errors |
+| Plan score | coverage 40, overtime 20, cost 20, wellbeing 20, each against doing nothing |
+
+## Data model
+
+27 domain tables plus alerts, transitions, tool calls, rules, assumptions and the graph outbox, in a private `wfi` schema that Supabase does not expose through its public API. See `backend/migrations/001_init.sql`.
+
+## Roles
+
+| | Look | Run agents, approve, reset | Change rules |
+|---|---|---|---|
+| Viewer (codes only, no names) | yes | no | no |
+| Manager | yes | yes | no |
+| Administrator (access code) | yes | yes | yes |
