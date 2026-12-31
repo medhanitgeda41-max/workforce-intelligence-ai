@@ -41,10 +41,11 @@ export async function api<T = Any>(path: string, init?: { method?: string; body?
 }
 
 /** Fetch a file with the session token and hand it to the browser as a download. */
-export async function download(path: string, name: string) {
+export async function download(path: string, name: string) { save(await fetchFile(path), name); }
+export async function fetchFile(path: string) {
   const r = await fetch(API + path, { headers: { Authorization: `Bearer ${getSession()?.token}` } }).catch(() => null);
   if (!r?.ok) throw new ApiError("The file could not be downloaded. Try again.", r?.status ?? 0);
-  save(await r.blob(), name);
+  return r.blob();
 }
 export function save(blob: Blob, name: string) {
   const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = name; a.click();

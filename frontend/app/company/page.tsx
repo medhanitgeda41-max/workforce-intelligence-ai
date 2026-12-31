@@ -2,7 +2,7 @@
 import Link from "next/link";
 import { useRef, useState } from "react";
 import { Loading, Page, Scroll, Sheet, Tag } from "@/components/ui";
-import { api, changed, day, download, getSession, n0, save, useApi, type Any } from "@/lib/api";
+import { api, changed, day, download, fetchFile, getSession, n0, save, useApi, type Any } from "@/lib/api";
 
 const HOW: Record<string, [string, "good" | "blue" | "warn" | "plain"]> = { known: ["Known name", "good"], remembered: ["Remembered", "good"], similar: ["Similar name", "blue"], ai: ["AI suggestion", "blue"], you: ["Your choice", "good"], personal: ["Personal, left out", "plain"], none: ["Not used", "warn"] };
 type Choices = Record<string, { kind?: string | null; columns?: Record<string, string | null> }>;
@@ -41,7 +41,7 @@ export default function Company() {
   return <Page title="Upload Company Data" lead="Bring a company's own Excel file. The app recognises its headings, even if every company names things differently.">
     {d.mode === "uploaded" && <p className="sheet">{d.org_name} is loaded now. A new upload replaces it. To bring back the built-in demo, use Reset demo in the <Link className="underline" href="/demo">Demonstration Centre</Link>.</p>}
     <Sheet title="Get a file" note="Fill in the template, use your own spreadsheet, or try a fictional hotel whose headings are deliberately messy.">
-      <div className="flex flex-wrap gap-3"><button className="btn btn-line" disabled={!!busy} onClick={() => run("t", () => download("/company/template.xlsx", "workforce-template.xlsx"))}>{busy === "t" ? "Preparing…" : "Download the template"}</button><button className="btn btn-line" disabled={!!busy} onClick={() => run("s", () => download("/company/sample.xlsx", "marina-view-hotel.xlsx"))}>{busy === "s" ? "Preparing…" : "Download the sample hotel"}</button></div></Sheet>
+      <div className="flex flex-wrap gap-3"><button className="btn btn-main" disabled={!!busy} onClick={() => run("try", async () => { const b = await fetchFile("/company/sample.xlsx"); take(new File([b], "marina-view-hotel.xlsx")); setOrg("Marina View Hotel"); })}>{busy === "try" ? "Preparing…" : "Try the sample hotel"}</button><button className="btn btn-line" disabled={!!busy} onClick={() => run("t", () => download("/company/template.xlsx", "workforce-template.xlsx"))}>{busy === "t" ? "Preparing…" : "Download the template"}</button><button className="btn btn-line" disabled={!!busy} onClick={() => run("s", () => download("/company/sample.xlsx", "marina-view-hotel.xlsx"))}>{busy === "s" ? "Preparing…" : "Download the sample hotel"}</button></div></Sheet>
     <Sheet title="Upload it">
       <div onDragOver={e => { e.preventDefault(); setOver(true); }} onDragLeave={() => setOver(false)} onDrop={e => { e.preventDefault(); setOver(false); take(e.dataTransfer.files[0]); }} className={`rounded-md border-2 border-dashed p-6 ${over ? "border-peg bg-pegwash" : "border-[#9db3ae]"}`}>
         <input ref={input} type="file" accept=".xlsx" className="sr-only" id="file" onChange={e => { take(e.target.files?.[0]); e.target.value = ""; }} />
