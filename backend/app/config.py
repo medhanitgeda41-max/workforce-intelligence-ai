@@ -1,6 +1,21 @@
 """Server-side configuration. Secrets come only from environment variables."""
+import re
 from functools import lru_cache
+from urllib.parse import quote
+
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def clean_database_url(url: str) -> str:
+    """Accept a pasted address: drop stray spaces and quotes, and encode symbols in the password."""
+    url = url.strip().strip("'\"`").strip()
+    m = re.fullmatch(r"(postgres(?:ql)?://[^:/@]+:)(.*)@([^@]+)", url, re.S)
+    if not m:
+        return url
+    head, password, tail = m.groups()
+    encoded = re.fullmatch(r"(?:[A-Za-z0-9._~!$&'()*+,;=-]|%[0-9A-Fa-f]{2})*", password)
+    return f"{head}{password if encoded else quote(password, safe='')}@{tail}"
 
 
 class Settings(BaseSettings):
@@ -30,6 +45,11 @@ class Settings(BaseSettings):
 
     simulated_week_seconds: float = 0         # optional pause so the audience can follow
 
+    @field_validator("database_url")
+    @classmethod
+    def _clean_url(cls, v: str) -> str:
+        return clean_database_url(v)
+
     @property
     def is_production(self) -> bool:
         return self.environment.lower() == "production"
@@ -39,11 +59,20 @@ class Settings(BaseSettings):
         return [o.strip().rstrip("/") for o in self.cors_origins.split(",") if o.strip()]
 
     def check(self) -> None:
+        from psycopg import ProgrammingError
+        from psycopg.conninfo import conninfo_to_dict
+        try:
+            conninfo_to_dict(self.database_url)
+        except ProgrammingError:
+            # The driver's own message can contain the password, so it must not reach the logs.
+            raise RuntimeError("DATABASE_URL is not a valid PostgreSQL address. Copy it again from Supabase.") from None
         if self.is_production:
             if len(self.jwt_secret) < 32:
                 raise RuntimeError("JWT_SECRET must be at least 32 characters in production")
             if "localhost" in self.database_url:
-                raise RuntimeError("DATABASE_URL points at localhost in production")
+                raise RuntimeError("DATABASE_URL is not set")
+            if "PASSWORD" in self.database_url and "%5B" in self.database_url:
+                raise RuntimeError("DATABASE_URL still contains the password placeholder")
             if "*" in self.origins:
                 raise RuntimeError("CORS_ORIGINS must list exact origins in production")
 
