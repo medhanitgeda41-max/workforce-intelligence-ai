@@ -69,6 +69,12 @@ Skills and Productivity run in parallel. State is a Pydantic model (`schemas.py`
 | Manager | yes | yes | no |
 | Administrator (access code) | yes | yes | yes |
 
+## What the language model may write
+
+Each agent hands the model finished sentences, never loose figures. A reply is thrown away, and the rule-based wording used, if it holds a
+number that is not in the facts, or if one of its sentences mixes numbers, teams or plans from different facts. This stops invented figures
+and false comparisons between real ones. It cannot catch every badly worded sentence, so all decisions use the calculated values, not the text.
+
 ## Recognising a company's own words
 
 `aliases.py` maps any heading to a field in this order, and the interface shows which step was used:

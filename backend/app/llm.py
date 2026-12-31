@@ -2,7 +2,9 @@
 
 The LLM explains, compares and picks follow-up checks. It never supplies a figure: any
 number in its text that is not present in the supplied facts causes the text to be
-discarded in favour of the rule-based wording, and that is recorded.
+discarded in favour of the rule-based wording, and that is recorded. Facts are finished
+sentences, and one sentence of the reply may only use the numbers and names of one fact, so
+real numbers cannot be combined into a false comparison.
 """
 import json
 import logging
@@ -46,7 +48,7 @@ def _call(prompt: str) -> dict:
         text = "".join(b.get("text", "") for b in r.json()["content"])
     else:
         r = httpx.post(f"{base}/chat/completions", timeout=s.llm_timeout_seconds, headers={"Authorization": f"Bearer {s.llm_api_key}"},
-                       json={"model": _model(), "max_completion_tokens": 2000, "response_format": {"type": "json_object"},
+                       json={"model": _model(), "max_completion_tokens": 2000, "temperature": .2, **({"reasoning_effort": "low"} if "gpt-oss" in _model() else {}), "response_format": {"type": "json_object"},
                              "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]})
         r.raise_for_status()
         text = r.json()["choices"][0]["message"]["content"]
@@ -73,17 +75,32 @@ def ungrounded(text: str, facts) -> list[float]:
     return [n for n, dp in _numbers(text) if not any(abs(round(k, dp) - n) < 1e-9 for k in known)]
 
 
-def explain(task: str, facts: dict, fallback: str) -> dict:
-    """Returns {text, mode, note}. `fallback` is deterministic wording built from the same facts."""
+def mixed(text: str, facts: list[str], names=()) -> list[str]:
+    """Sentences whose numbers and team or plan names do not all come from one single fact."""
+    bad = []
+    for part in re.split(r"(?<=[.!?;])\s+", text):
+        used = [n for n in names if n.lower() in part.lower()]
+        if not any(not ungrounded(part, [f]) and all(n.lower() in f.lower() for n in used) for f in facts):
+            bad.append(part)
+    return bad
+
+
+def explain(task: str, facts: list[str], fallback: str, names=()) -> dict:
+    """Returns {text, mode, note}. Facts are sentences; `fallback` is deterministic wording built from the same facts."""
+    facts = list(dict.fromkeys(x.strip() for f in [*facts, *re.split(r"(?<=[.!?])\s+", fallback)] if (x := f.rstrip(". ") + ".")))
     if not configured():
         return {"text": fallback, "mode": "rules", "note": "No LLM key configured"}
     try:
-        text = str(_call(f'{task}\nReturn {{"text": "2 to 4 short sentences"}}.\nFACTS:\n{json.dumps(facts, default=str)}')["text"]).strip()
+        text = str(_call(f'{task}\nReword the facts below for a busy manager, most important first. Keep who needs help and who gives help exactly as stated. '
+                         f'Each sentence may use one fact only: do not combine or compare facts, and add no reasons or opinions of your own.\n'
+                         f'Return {{"text": "2 to 4 short sentences"}}.\nFACTS:\n' + "\n".join(f"- {f}" for f in facts))["text"]).strip()
         if not text:
             raise ValueError("empty text")
         bad = ungrounded(text, facts)
         if bad:
             return {"text": fallback, "mode": "rules", "note": f"LLM text discarded: it contained {len(bad)} number(s) not found in the evidence"}
+        if mixed(text, facts, names):
+            return {"text": fallback, "mode": "rules", "note": "LLM text discarded: a sentence combined numbers or names from different facts"}
         return {"text": text, "mode": "llm", "note": _model()}
     except Exception as e:
         log.warning("LLM unavailable: %s", type(e).__name__)

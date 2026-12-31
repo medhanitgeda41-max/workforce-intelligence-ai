@@ -110,7 +110,8 @@ def test_unknown_labels_cannot_reach_cypher(calm):
         G.graph().write([("x", "Risk) DETACH DELETE (n", {})], [])
 
 
-FACTS = {"coverage": 71.6, "teams": ["Contact Centre"], "changes": 45}
+FACTS = ["Contact Centre coverage is 71.6% with 45 changes.", "Balance is 81.1 out of 100.", "Nobody works 44 or more hours.", "Fleet has room to help."]
+TEAMS = ["Contact Centre", "Fleet"]
 
 
 @pytest.fixture
@@ -128,6 +129,12 @@ def test_llm_text_with_invented_numbers_is_discarded(fake_llm):
     fake_llm({"text": "This saves 30% of labour cost."})
     r = llm.explain("t", FACTS, "fallback")
     assert r["mode"] == "rules" and r["text"] == "fallback" and "discarded" in r["note"]
+    fake_llm({"text": "Balance is 81.1, well above the limit of 44."})                  # both numbers are real, the comparison is not
+    assert "different facts" in llm.explain("t", FACTS, "fallback", TEAMS)["note"]
+    fake_llm({"text": "Fleet has 71.6% coverage."})                                      # a real number on the wrong team
+    assert llm.explain("t", FACTS, "fallback", TEAMS)["mode"] == "rules"
+    fake_llm({"text": "Contact Centre can only fill 72% of its shifts. Fleet has room to help."})
+    assert llm.explain("t", FACTS, "fallback", TEAMS)["mode"] == "llm"
     fake_llm(TimeoutError())
     assert llm.explain("t", FACTS, "fallback")["text"] == "fallback"
 
