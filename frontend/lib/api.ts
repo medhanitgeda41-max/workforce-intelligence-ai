@@ -40,6 +40,17 @@ export async function api<T = Any>(path: string, init?: { method?: string; body?
   return data as T;
 }
 
+/** Fetch a file with the session token and hand it to the browser as a download. */
+export async function download(path: string, name: string) {
+  const r = await fetch(API + path, { headers: { Authorization: `Bearer ${getSession()?.token}` } }).catch(() => null);
+  if (!r?.ok) throw new ApiError("The file could not be downloaded. Try again.", r?.status ?? 0);
+  save(await r.blob(), name);
+}
+export function save(blob: Blob, name: string) {
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
 /** Load data, optionally again every `poll` ms. Keeps the old data on screen while reloading. */
 export function useApi<T = Any>(path: string | null, poll?: number) {
   const [data, setData] = useState<T | null>(null);

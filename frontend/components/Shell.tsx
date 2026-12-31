@@ -9,7 +9,7 @@ const NAV: [string, [string, string][]][] = [
   ["The week", [["/", "Executive Overview"], ["/workforce", "Workforce Intelligence"], ["/departments", "Departments and Teams"], ["/skills", "Skills and Capabilities"], ["/workload", "Workload and Productivity"], ["/forecast", "Demand Forecasting"]]],
   ["Decisions", [["/plans", "AI Workforce Plans"], ["/approvals", "Approval Centre"]]],
   ["Behind the decision", [["/activity", "Agent Activity"], ["/evidence", "Evidence Graph"], ["/history", "Execution History"]]],
-  ["Run it", [["/demo", "Demonstration Centre"], ["/settings", "Settings"]]]];
+  ["Run it", [["/demo", "Demonstration Centre"], ["/company", "Upload Company Data"], ["/settings", "Settings"]]]];
 
 export default function Shell({ children }: { children: ReactNode }) {
   const [s, set] = useState<Session | null | undefined>(undefined);
@@ -36,7 +36,7 @@ function TopBar({ s }: { s: Session }) {
   const { data } = useApi("/demo", 4000);
   const run = data?.run as Any;
   return <div className="flex flex-wrap items-center gap-x-5 gap-y-2 border-b border-line bg-white px-4 py-2.5 text-[14px] sm:px-8">
-    <span><strong className="font-semibold">Dubai Operations Group</strong> <span className="text-soft">is a fictional organisation. All data is simulated.</span></span>
+    <span><strong className="font-semibold">{data?.org_name ?? "Dubai Operations Group"}</strong> <span className="text-soft">{data?.mode === "uploaded" ? "is uploaded data. Results are simulated estimates." : "is a fictional organisation. All data is simulated."}</span></span>
     <span className="ml-auto flex flex-wrap items-center gap-3">{run && <Link href={run.status === "WAITING_FOR_APPROVAL" ? "/approvals" : "/activity"} className="flex items-center gap-2 underline-offset-2 hover:underline">{isActive(run.status) ? "Agents working" : "Last run"} <StatusTag status={run.status} /></Link>}
       <span className="text-soft">{s.name}</span><button className="underline underline-offset-2" onClick={() => setSession(null)}>Sign out</button></span></div>;
 }

@@ -220,6 +220,8 @@ def inject_crisis(actor: str = "system") -> dict:
         st = conn.execute("SELECT * FROM demo_state WHERE id=1 FOR UPDATE").fetchone()
         if st["crisis_injected"]:
             raise Busy("The crisis is already active. Reset the demo to start again.")
+        if st["mode"] != "demo":
+            raise Busy("The crisis belongs to the built-in demo. Reset the demo to use it.")
         anchor, rng, rate_rows = st["anchor_date"], np.random.default_rng(7), 0
         for t in W.TEAMS:
             if t[0] not in W.SURGE:

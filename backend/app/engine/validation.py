@@ -105,12 +105,14 @@ def validate(c: dict, actions: list[dict], tasks: dict[int, dict], before: dict,
     check("remaining_gap", "Remaining coverage gaps", gaps, "No team is left below the alert level", "warning")
     budget = []
     for dep, limit in c["budgets"].items():
+        if limit is None:
+            continue
         spend = sum(e["hours"] * e["rate"] for e in emps.values() if c["teams"][e["team"]]["dept"] == dep) \
             + sum(v["overtime_cost"] for v in after["per_team"].values() if v["department"] == dep) \
             + sum(8 * emps[a["employee_id"]]["rate"] * R["overtime_multiplier"] for a in moves if a["action"] == "extra_shift" and c["teams"][slots[a["to_shift_id"]]["team"]]["dept"] == dep)
         if spend > limit:
             budget.append(f"{dep} would be {spend - limit:,.0f} AED over its weekly budget")
-    check("budget", "Department weekly budgets", budget, "All departments stay within budget", "warning")
+    check("budget", "Department weekly budgets", budget, "All departments with a known budget stay within it", "warning")
     missing = [f"{e['code']} has no skill records" for e in (emps[i] for i in touched) if not e["skills"]]
     check("data_quality", "Records behind this plan are complete", missing, "No missing records for affected people", "warning")
 

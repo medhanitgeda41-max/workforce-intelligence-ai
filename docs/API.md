@@ -27,3 +27,13 @@ Interactive documentation is at `/docs` on the backend. Send `Authorization: Bea
 `limits` accepts `max_changes`, `max_extra_cost`, `allow_extra_shifts` and `exclude_employees`.
 
 Errors are `{"detail": "..."}`: 401 not signed in, 403 role too low, 409 conflicts with the current state, 422 invalid input, 429 too many requests.
+
+## Upload a company
+
+| Method and path | Role | Purpose |
+|---|---|---|
+| `GET /company/template.xlsx`, `GET /company/sample.xlsx` | any | Blank template, or a fictional hotel with messy headings |
+| `POST /company/preview` | manager | Recognise sheets, columns and names in a base64 .xlsx. Stores nothing |
+| `POST /company/load` | manager | Replace the loaded organisation, with the person's corrections in `choices` |
+
+`POST /demo/reset` brings back the built-in Dubai Operations Group.

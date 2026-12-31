@@ -127,6 +127,14 @@ def _inputs(agent, s: WorkflowState) -> dict:
     return base
 
 
+def are(n) -> str:
+    return "is" if (n if isinstance(n, int) else len(list(n))) == 1 else "are"
+
+
+def count(n: int, one: str = "person", many: str = "people") -> str:
+    return f"{n} {one if n == 1 else many}"
+
+
 def names(items) -> str:
     items = list(items)
     return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1] if items else "none"
@@ -172,12 +180,12 @@ def monitor(ctx: Ctx, s: WorkflowState):
         graph().write([(uid, "Risk", {"name": f"{t['team']} staffing shortage", "severity": sev, "run_id": s.run_id})], [(f"evidence:{e}", "EVIDENCE_SUPPORTS_RISK", uid) for e in cite])
         ev[str(t["team_id"])] = cite
     if spare:
-        e = ctx.evidence("spare_capacity", "shifts", [i for t in spare for i in t["shift_ids"]], "Roster for the planning week", f"{names(t['team'] for t in spare)} have spare capacity",
+        e = ctx.evidence("spare_capacity", "shifts", [i for t in spare for i in t["shift_ids"]], "Roster for the planning week", f"{names(t['team'] for t in spare)} {'has' if len(spare) == 1 else 'have'} spare capacity",
                          "expected demand / rostered productive hours, below 75%", {t["team"]: t["utilisation"] for t in spare}, {"team_ids": [t["team_id"] for t in spare]})
         findings.append(Finding(statement=f"{names(t['team'] for t in spare)} can lend people: expected use is {names(str(t['utilisation']) + '%' for t in spare)} of capacity", evidence_ids=[e]))
         ev["spare"] = [e]
         ctx.support(ids, [e])
-    text = f"{names(t['team'] for t in short)} are short of staff next week while {names(t['team'] for t in spare)} have room to help." if spare else f"{names(t['team'] for t in short)} are short of staff next week."
+    text = f"{names(t['team'] for t in short)} {are(short)} short of staff next week while {names(t['team'] for t in spare)} {'has' if len(spare) == 1 else 'have'} room to help." if spare else f"{names(t['team'] for t in short)} {are(short)} short of staff next week."
     db.q("UPDATE workflow_runs SET headline=%s WHERE id=%s", (text, s.run_id))
     rep = ctx.report(findings, .92, "Uses last week's demand; the forecast agent refines it.", "Describe the workforce situation for a manager in plain words.",
                      {"short_of_staff": [{k: t[k] for k in ("team", "coverage", "short_shifts")} for t in short], "spare_capacity": [{k: t[k] for k in ("team", "utilisation")} for t in spare], "alert_level": limit}, text,
@@ -212,11 +220,11 @@ def skills(ctx: Ctx, s: WorkflowState):
     if stuck:
         holders = [r for r in people if r["skill_id"] in {q["skill_id"] for q in db.q("SELECT DISTINCT skill_id FROM task_requirements WHERE task_id=ANY(%s) AND certification_required", (stuck,))} and r["certified"]]
         away = sum(1 for h in holders if free[h["employee_id"]]["days_absent"])
-        e = ctx.evidence("skill_concentration", "tasks", stuck, "Unassigned tasks that need a certification, and the people who hold it", f"{len(stuck)} specialist tasks have no owner; {len(holders)} people hold the certification and {away} of them are away",
+        e = ctx.evidence("skill_concentration", "tasks", stuck, "Unassigned tasks that need a certification, and the people who hold it", f"{len(stuck)} specialist tasks have no owner; {count(len(holders))} hold{'s' if len(holders) == 1 else ''} the certification and {away} {are(away)} away",
                          "count of unassigned certified-only tasks; count of certified holders", {"tasks": len(stuck), "holders": len(holders), "away": away}, {"team_ids": t})
         ctx.support(t, [e])
         skill = holders[0]["skill"] if holders else "the specialist skill"
-        findings.append(Finding(statement=f"{skill} depends on {len(holders)} people for {len(stuck)} waiting tasks, and {away} of them are away", evidence_ids=[e], severity="medium"))
+        findings.append(Finding(statement=f"{skill} depends on {count(len(holders))} for {len(stuck)} waiting tasks, and {away} {are(away)} away", evidence_ids=[e], severity="medium"))
         concentration = [{"skill": skill, "holders": len(holders), "away": away, "tasks": len(stuck)}]
     choice = llm.choose("Which extra checks would help confirm that cover is available?", {"high_load": "check whether possible helpers are already overloaded", "graph": "look up how the specialist skill is spread in the knowledge graph"},
                         {"qualified": {team_names[k]: len(v) for k, v in cover.items()}, "concentration": concentration}, ["high_load"] + (["graph"] if concentration else []))
@@ -230,7 +238,7 @@ def skills(ctx: Ctx, s: WorkflowState):
         extra["graph_links_checked"] = len(g["edges"])
     n = len({c for v in cover.values() for c in v})
     training = [f"Certify more people in {x['skill']}: only {x['holders']} hold it" for x in concentration if x["holders"] <= 5]
-    text = f"{n} qualified people in other teams could help." + (f" {concentration[0]['skill']} is a bottleneck: only {concentration[0]['holders']} people are certified and {concentration[0]['away']} is away." if concentration else "")
+    text = f"{n} qualified people in other teams could help." + (f" {concentration[0]['skill']} is a bottleneck: only {count(concentration[0]['holders'])} {are(concentration[0]['holders'])} certified and {concentration[0]['away']} {are(concentration[0]['away'])} away." if concentration else "")
     rep = ctx.report(findings, .88, "Skill levels are self-contained records; recent practice is not measured.", "Explain who can help and which skill is scarce.",
                      {"qualified_helpers": n, "by_team": {team_names[k]: len(v) for k, v in cover.items()}, "scarce": concentration}, text, ["Skill records do not show how recently a skill was used"],
                      {"qualified": {str(k): v for k, v in cover.items()}, "concentration": concentration, "training": training, "follow_up": choice, "extra": extra, "evidence": findings[-1].evidence_ids if findings else []})
@@ -253,19 +261,28 @@ def productivity(ctx: Ctx, s: WorkflowState):
         cause = "more work than staff" if b["demand_change_pct"] > 10 else "lower output with normal demand" if p["pace_change_pct"] < -10 else "no clear change"
         diag[p["team"]] = cause
         findings.append(Finding(statement=f"{p['team']}: {cause}. On-time work fell to {p['on_time']}% while demand rose {b['demand_change_pct']}%" if b["demand_change_pct"] > 10 else f"{p['team']}: {cause}", evidence_ids=[e], severity="high" if b["demand_change_pct"] > 10 else "low"))
+    seen = {p["team_id"] for p in prod}
+    short_names = {x["team_id"]: x["team"] for x in s.monitoring.data["short"]}
+    for tid in (x for x in t if x not in seen):
+        # An uploaded company may not record output. Say so; never guess about people.
+        b, name = backlog[str(tid)], short_names[tid]
+        diag[name] = "more work than staff" if b["demand_change_pct"] > 10 else "fewer staff than the work needs"
+        e = ctx.evidence("demand_change", "workload_records", b["record_ids"], "Daily workload records, last 7 days", f"{name} demand changed by {b['demand_change_pct']}% against its usual week", "last 7 days of demand / average week before the last two", {k: b[k] for k in ("demand_change_pct", "demand_last_week", "demand_usual_week")}, {"team_id": tid})
+        ctx.support([tid], [e])
+        findings.append(Finding(statement=f"{name}: {diag[name]}. Demand changed by {b['demand_change_pct']}%", evidence_ids=[e], severity="high"))
     e = ctx.evidence("workload_balance", "workload_records", bal["record_ids"], "Workload records for all teams, last 7 days", f"Workload balance is {bal['index']} out of 100", "100 x (1 - Gini coefficient of team use of capacity)", {x["team"]: x["utilisation"] for x in bal["teams"]})
     ctx.support(t, [e])
     findings.append(Finding(statement=f"Work is unevenly spread: balance is {bal['index']} out of 100", evidence_ids=[e], severity="medium"))
     ev_abs = []
     if av["absence_record_ids"]:
-        ev_abs = [ctx.evidence("absence", "absence_records", av["absence_record_ids"], "Absence records that overlap the planning week", f"{len(av['away'])} people in the affected teams are away next week", "count of people with an absence in the planning week", {"people_away": len(av["away"])}, {"team_ids": t})]
+        ev_abs = [ctx.evidence("absence", "absence_records", av["absence_record_ids"], "Absence records that overlap the planning week", f"{count(len(av['away']))} in the affected teams {are(len(av['away']))} away next week", "count of people with an absence in the planning week", {"people_away": len(av["away"])}, {"team_ids": t})]
         ctx.support(t, ev_abs)
-        findings.append(Finding(statement=f"{len(av['away'])} people in these teams are away next week", evidence_ids=ev_abs, severity="medium"))
+        findings.append(Finding(statement=f"{count(len(av['away']))} in these teams {are(len(av['away']))} away next week", evidence_ids=ev_abs, severity="medium"))
     near = ot["high_load_people"]
-    text = f"The backlog comes from more work than staff, not from people working less. {len(near)} people in the affected teams already average {ot['threshold']:.0f} or more hours a week."
+    text = ("The backlog comes from more work than staff, not from people working less." if prod else "These teams have more work than staff.") + f" {count(len(near)) if near else 'Nobody'} in the affected teams already {'average' if len(near) > 1 else 'averages'} {ot['threshold']:.0f} or more hours a week."
     rep = ctx.report(findings, .85, "Output per hour is a team measure and changes with task difficulty.", "Explain why work is piling up. Do not judge individuals.",
                      {"diagnosis": diag, "balance": bal["index"], "people_near_limit": len(near), "threshold": ot["threshold"], "teams": [{k: p[k] for k in ("team", "tasks_per_100h", "usual_tasks_per_100h", "on_time", "usual_on_time")} for p in prod]}, text,
-                     ["No individual is rated: one metric can never show that a person underperforms", "On-time results are weekly and may lag"],
+                     ["No individual is rated: one metric can never show that a person underperforms"] + (["No output records were provided, so output per hour cannot be judged"] if len(seen) < len(t) else ["On-time results are weekly and may lag"]),
                      {"diagnosis": diag, "balance": bal, "near_limit": near, "productivity": prod, "away": av["away"], "evidence": {"absence": ev_abs}})
     return {"productivity": rep}
 
@@ -278,7 +295,7 @@ def forecasting(ctx: Ctx, s: WorkflowState):
     for t in f["teams"]:
         if t["team_id"] not in s.target_team_ids:
             continue
-        e = ctx.evidence("demand_forecast", "workload_records", t["record_ids"], "84 days of daily demand (last 14 listed)", f"{t['team']} is expected to need {t['total']} hours of work next week (range {t['total_low']} to {t['total_high']})",
+        e = ctx.evidence("demand_forecast", "workload_records", t["record_ids"], f"{f['history_days']} days of daily demand (last 14 listed)", f"{t['team']} is expected to need {t['total']} hours of work next week (range {t['total_low']} to {t['total_high']})",
                          f"{t['method']}; chosen because it had the lowest error in 4 backtests ({100 * t['wape']:.1f}% average error)", {k: t[k] for k in ("total", "total_low", "total_high", "wape", "method", "needed_shifts", "rostered_shifts", "coverage")}, {"team_id": t["team_id"]}, "high" if t["wape"] < .1 else "medium")
         ev[str(t["team_id"])] = e
         uid = f"forecast:{s.run_id}:{t['team_id']}"
@@ -305,11 +322,11 @@ def causes(s: WorkflowState) -> list[dict]:
         t = next(t for t in f["teams"] if t["team_id"] == x["team_id"])
         out.append({"cause": f"Demand for {x['team']} rose faster than its roster", "detail": f"{t['needed_shifts']} staff shifts needed, {t['rostered_shifts']} rostered", "evidence_ids": ev[:2] + [f["evidence"][str(x["team_id"])]]})
     if p["away"]:
-        out.append({"cause": "Absences remove cover in the same week", "detail": f"{len(p['away'])} people are away", "evidence_ids": p["evidence"]["absence"]})
+        out.append({"cause": "Absences remove cover in the same week", "detail": f"{count(len(p['away']))} {are(len(p['away']))} away", "evidence_ids": p["evidence"]["absence"]})
     for x in k["concentration"]:
         out.append({"cause": f"{x['skill']} is held by too few people", "detail": f"{x['tasks']} specialist tasks wait for {x['holders']} certified people", "evidence_ids": k["evidence"]})
     if m["spare"]:
-        out.append({"cause": "Spare staff sit in other teams", "detail": f"{names(x['team'] for x in m['spare'])} have spare capacity", "evidence_ids": m["evidence"]["spare"]})
+        out.append({"cause": "Spare staff sit in other teams", "detail": f"{names(x['team'] for x in m['spare'])} {'has' if len(m['spare']) == 1 else 'have'} spare capacity", "evidence_ids": m["evidence"]["spare"]})
     return out
 
 
@@ -328,7 +345,7 @@ def optimise(ctx: Ctx, s: WorkflowState):
     rep = ctx.report(findings, round(min(s.forecast.confidence, .9), 2), "Plan results depend on the forecast and on the planning assumptions.", "Explain the causes of the imbalance and what the calculated plans have in common.",
                      {"causes": [{k: c[k] for k in ("cause", "detail")} for c in why], "do_nothing": {k: base[k] for k in ("coverage_affected", "overtime_hours", "end_backlog")},
                       "plans": [{"name": p["name"], **{k: p["metrics"][k] for k in ("changes", "coverage_affected", "overtime_hours", "added_cost")}} for p in r["plans"]]}, text,
-                     ["Costs use synthetic pay rates"], {"causes": why, "plans": r["plans"], "baseline": base})
+                     ["Costs depend on the pay rates in the data"], {"causes": why, "plans": r["plans"], "baseline": base})
     return {"optimisation": rep, "plan_ids": s.plan_ids | {p["kind"]: p["plan_id"] for p in r["plans"]}, "plan_round": s.plan_round + 1}
 
 
@@ -371,7 +388,7 @@ def request_approval(ctx: Ctx, s: WorkflowState):
              "forecast": [{k: t[k] for k in ("team", "total", "total_low", "total_high", "needed_shifts", "rostered_shifts", "coverage", "expected_overtime", "method")} for t in s.forecast.data["teams"] if t["team_id"] in s.target_team_ids],
              "scenarios": s.forecast.data["scenarios"], "baseline": base, "reason": say["text"], "reason_mode": say["mode"], "reason_note": say["note"], "score_weights": tools.opt.WEIGHTS, "confidence": conf,
              "uncertainty": s.forecast.uncertainty, "assumptions": best["assumptions"], "remaining_risks": [w["detail"] for w in warn], "training": s.skills.data["training"],
-             "limitations": ["All data is synthetic", "Rules are demo settings, not legal advice", "No message is sent to anyone"], "manager_limits": s.limits}
+             "limitations": ["All data is synthetic" if db.one("SELECT mode FROM demo_state")["mode"] == "demo" else "Uploaded data was not checked against the company's own systems", "Rules are demo settings, not legal advice", "No message is sent to anyone"], "manager_limits": s.limits}
     r = ctx.tool("create_approval_request", run_id=s.run_id, recommended_plan_id=best["id"], brief=brief)
     set_status(s.run_id, "WAITING_FOR_APPROVAL")
     return {"request_id": r["request_id"], "approval_round": s.approval_round + 1, "_status": "waiting", "_log": {"summary": say["text"], "narrative_mode": say["mode"], "narrative_note": say["note"], "recommended_plan": best["name"], "request_id": r["request_id"], "confidence": conf, "uncertainty": s.forecast.uncertainty}}

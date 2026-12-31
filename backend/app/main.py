@@ -1,4 +1,6 @@
 """HTTP API. Read endpoints need a signed-in user; anything that changes data needs a manager."""
+import base64
+import binascii
 import logging
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -6,10 +8,10 @@ from typing import Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from . import agents, auth, context, db, llm, seed, tools, world
+from . import agents, auth, context, db, imports, llm, seed, tools
 from .auth import User, current, need, throttle
 from .config import settings
 from .engine import optimizer as opt
@@ -78,7 +80,7 @@ def ready():
         kg = graph().status()
     except Exception as e:
         return JSONResponse({"status": "unavailable", "postgresql": {"connected": False, "error": type(e).__name__}}, 503)
-    return {"status": "ok" if kg["connected"] else "degraded", "postgresql": pg, "evidence_graph": kg, "reasoning": llm.mode(), "data": "synthetic"}
+    return {"status": "ok" if kg["connected"] else "degraded", "postgresql": pg, "evidence_graph": kg, "reasoning": llm.mode(), "data": (db.one("SELECT mode m FROM demo_state") or {"m": "demo"})["m"].replace("demo", "synthetic")}
 
 
 class SignIn(BaseModel):
@@ -119,7 +121,7 @@ def overview(_: User = Depends(current)):
     holders = db.q("SELECT s.name, count(*) FILTER (WHERE es.certified) certified FROM skills s LEFT JOIN employee_skills es ON es.skill_id=s.id WHERE s.specialist GROUP BY 1 ORDER BY 2,1")
     last = db.one("SELECT id,status,headline,created_at FROM workflow_runs ORDER BY created_at DESC LIMIT 1")
     away = sum(1 for e in c["emps"].values() if e["absent"])
-    return {"organisation": world.ORG, "week_start": a, "crisis_active": st["crisis_injected"], "employees": len(c["emps"]), "available": len(c["emps"]) - away, "away": away,
+    return {"organisation": st["org_name"], "week_start": a, "crisis_active": st["crisis_injected"], "employees": len(c["emps"]), "available": len(c["emps"]) - away, "away": away,
             "coverage": m["coverage_overall"], "projected_overtime": m["overtime_hours"], "balance_index": m["balance_index"], "tasks": tasks, "trend": trend,
             "departments": [{"name": k, "coverage": round(sum(x["coverage"] * x["demand"] for x in v) / max(1, sum(x["demand"] for x in v)), 1), "utilisation": round(sum(x["utilisation"] for x in v) / len(v), 1),
                              "overtime": round(sum(x["overtime_hours"] for x in v), 1), "teams": v} for k, v in depts.items()],
@@ -171,7 +173,7 @@ def skills(_: User = Depends(current)):
              "(SELECT count(*) FROM task_requirements r JOIN tasks t ON t.id=r.task_id WHERE r.skill_id=s.id AND t.status<>'done') open_tasks,"
              "(SELECT count(*) FROM task_requirements r JOIN tasks t ON t.id=r.task_id WHERE r.skill_id=s.id AND t.status<>'done' AND t.assignee_id IS NULL) unassigned FROM skills s LEFT JOIN employee_skills es ON es.skill_id=s.id GROUP BY s.id ORDER BY s.id")
     mx = db.q("SELECT d.name department,es.skill_id,count(*) n FROM employee_skills es JOIN employees e ON e.id=es.employee_id JOIN teams t ON t.id=e.team_id JOIN departments d ON d.id=t.department_id GROUP BY 1,2")
-    return {"skills": s, "matrix": mx, "departments": [d[2] for d in world.DEPARTMENTS]}
+    return {"skills": s, "matrix": mx, "departments": [d["name"] for d in db.q("SELECT name FROM departments ORDER BY id")]}
 
 
 @app.get("/workload", tags=["dashboard"])
@@ -356,7 +358,7 @@ def set_rule(key: str, b: RuleIn, u: User = Depends(need("admin"))):
 
 @app.get("/demo", tags=["demo"])
 def demo_state(_: User = Depends(current)):
-    s = db.one("SELECT anchor_date,crisis_injected,seeded_at FROM demo_state")
+    s = db.one("SELECT anchor_date,crisis_injected,seeded_at,mode,org_name,notes FROM demo_state")
     run = db.one("SELECT id,status,headline,error,fault_drill,created_at FROM workflow_runs ORDER BY created_at DESC LIMIT 1")
     return {**s, "run": run, "counts": {t: db.one(f"SELECT count(*) n FROM {t}")["n"] for t in ("employees", "teams", "departments", "tasks", "workload_records", "shift_assignments")}}
 
@@ -369,3 +371,45 @@ def demo_reset(u: User = Depends(need("manager"))):
 @app.post("/demo/crisis", tags=["demo"], dependencies=[Depends(throttle("reset", 10, 60))])
 def demo_crisis(u: User = Depends(need("manager"))):
     return seed.inject_crisis(u.actor)
+
+
+# ---------------------------------------------------------------- upload a company
+class Upload(BaseModel):
+    file: str = Field(max_length=5_600_000)                 # base64, about 4 MB
+    choices: dict[str, dict] = Field(default_factory=dict)    # a person's corrections, per sheet
+
+
+class Load(Upload):
+    organisation: str = Field(min_length=2, max_length=60)
+    confirmed: bool                                           # "invented data, or I may use it here"
+
+
+def decode(b: Upload) -> bytes:
+    try:
+        return base64.b64decode(b.file, validate=True)
+    except binascii.Error:
+        raise HTTPException(422, "The file did not arrive in one piece. Try again.")
+
+
+@app.exception_handler(imports.BadFile)
+async def bad_file(_: Request, e: Exception):
+    return JSONResponse({"detail": str(e)}, 422)
+
+
+@app.get("/company/{which}.xlsx", tags=["company"])
+def company_file(which: Literal["template", "sample"], _: User = Depends(current)):
+    data = imports.template() if which == "template" else imports.sample()
+    return Response(data, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", headers={"Content-Disposition": f"attachment; filename=workforce-{which}.xlsx"})
+
+
+@app.post("/company/preview", tags=["company"], dependencies=[Depends(throttle("preview", 40, 60))])
+def company_preview(b: Upload, _: User = Depends(need("manager"))):
+    """Recognise sheets, columns and names. Nothing is stored."""
+    return imports.preview(decode(b), b.choices)
+
+
+@app.post("/company/load", tags=["company"], dependencies=[Depends(throttle("reset", 10, 60))])
+def company_load(b: Load, u: User = Depends(need("manager"))):
+    if not b.confirmed:
+        raise HTTPException(422, "Confirm that this data may be used in a shared demonstration")
+    return imports.load(decode(b), b.choices, b.organisation.strip(), u.actor)

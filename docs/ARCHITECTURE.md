@@ -68,3 +68,20 @@ Skills and Productivity run in parallel. State is a Pydantic model (`schemas.py`
 | Viewer (codes only, no names) | yes | no | no |
 | Manager | yes | yes | no |
 | Administrator (access code) | yes | yes | yes |
+
+## Recognising a company's own words
+
+`aliases.py` maps any heading to a field in this order, and the interface shows which step was used:
+
+1. **Known name**: a list of English and Arabic names, after expanding abbreviations ("Emp #" is "employee number").
+2. **Remembered**: a heading that someone corrected in an earlier upload (`import_aliases`).
+3. **Similar name**: spelling distance, for typing errors.
+4. **AI suggestion**: only when an LLM key is set. Only the heading text is sent, and the answer must be an unused field whose contents fit.
+5. **The person's choice** always wins.
+
+A match also needs contents of the right type, so a "Date" column full of team names is refused. Team, department and skill
+spellings are joined ("front-desk", "Frnt Desk"), but numbered or lettered names ("Team 1", "Team 2") stay apart.
+
+Personal columns (names, phone, passport and similar) are never stored and company staff numbers become new codes. The demo is one shared
+workspace, so it is not suitable for confidential data: a production version needs separate tenants and company sign-in.
+For an uploaded company the "what happened" week continues last week's demand with random noise. It is labelled as simulated.

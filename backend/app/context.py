@@ -68,7 +68,7 @@ def load(run_id: str | None = None, conn=None) -> dict:
             demand[r["team_id"]][(r["work_date"] - a).days] = float(r["demand"])
     c = {"anchor": a.isoformat(), "slots": slots, "emps": emps, "teams": {k: {"code": t["code"], "name": t["name"], "dept": t["dept"], "dept_code": t["dept_code"]} for k, t in teams.items()},
          "team_req": defaultdict(list), "demand": demand, "backlog": backlog, "rules": R, "assume": A,
-         "budgets": {d["name"]: float(d["weekly_budget"]) for d in db.q("SELECT name,weekly_budget FROM departments ORDER BY id", conn=conn)}}
+         "budgets": {d["name"]: float(d["weekly_budget"]) if d["weekly_budget"] else None for d in db.q("SELECT name,weekly_budget FROM departments ORDER BY id", conn=conn)}}
     for r in db.q("SELECT team_id,skill_id,min_level FROM team_requirements", conn=conn):
         c["team_req"][r["team_id"]].append({"skill_id": r["skill_id"], "min_level": r["min_level"], "certification_required": False})
     return set_need(c, demand)

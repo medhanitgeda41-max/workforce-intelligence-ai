@@ -13,6 +13,12 @@ Ten LangGraph agents find a staffing problem, work out why it happened, calculat
 5. Watch the changes being applied, verified and tested in a simulated week.
 6. Choose **Reset demo** to start again.
 
+
+## Use your own company
+
+Open **Upload Company Data**, choose an .xlsx file, check how its headings were recognised, and load it. The ten agents then work on that
+company. Try the sample hotel, whose headings ("Staff No.", "Crew", "Shft", "رقم الموظف") are deliberately messy. Use invented or approved data only: the public demo is shared.
+
 ## What is where
 
 | Folder | Contents |

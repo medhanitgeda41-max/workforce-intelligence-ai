@@ -76,6 +76,14 @@ def actual_demand(team, days: list[date], crisis: bool, run_id: str) -> list[flo
     return [day_demand(team, d, rng, surge_factor(team[0], 0, crisis) * level) for d in days]
 
 
+def continued_demand(last_week: list[float], team_id: int, run_id: str) -> list[float]:
+    """For an uploaded company the simulator has no hidden process, so it continues last week's
+    demand with its own random level and daily noise. The forecast never sees these figures."""
+    rng = np.random.default_rng(zlib.crc32(f"{run_id}:{team_id}".encode()))
+    level = rng.normal(1.0, .05)
+    return [float(max(0, d * level * rng.normal(1, .06))) for d in last_week]
+
+
 def actual_absences(employee_ids: list[int], run_id: str) -> list[tuple[int, int]]:
     """(employee, day index) pairs who unexpectedly miss a shift: about 1% of person-days."""
     rng = np.random.default_rng(zlib.crc32(f"{run_id}:absence".encode()))

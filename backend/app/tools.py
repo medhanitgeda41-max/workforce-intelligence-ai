@@ -265,6 +265,8 @@ def get_productivity_metrics(a: TeamsIn):
         s = [r for r in rows if r["team_id"] == tid]
         last, prior = s[-1], s[-9:-1]
         pace = lambda r: r["tasks_done"] / r["hours"] * 100
+        if not prior:
+            continue
         usual = sum(map(pace, prior)) / len(prior)
         out.append({"team_id": tid, "team": last["team"], "tasks_per_100h": round(pace(last), 1), "usual_tasks_per_100h": round(usual, 1), "pace_change_pct": round(100 * (pace(last) / usual - 1), 1),
                     "on_time": last["on_time"], "usual_on_time": round(sum(r["on_time"] for r in prior) / len(prior), 1), "difficulty": last["difficulty"], "rework": last["rework"],
@@ -350,7 +352,7 @@ def forecast_staffing_demand(a: RunIn):
         o.update(needed_shifts=round(sum(s["need"] for s in sl), 1), rostered_shifts=sum(len(s["assigned"]) for s in sl), coverage=m["per_team"][str(o["team_id"])]["coverage"],
                  expected_overtime=m["per_team"][str(o["team_id"])]["overtime_hours"], total=round(sum(o["demand"]), 1), total_low=round(sum(o["low"]), 1), total_high=round(sum(o["high"]), 1))
         o["gap_shifts"] = round(sum(max(0, s["need"] - len(s["assigned"])) for s in sl), 1)
-    return {"teams": out, "scenarios": scen, "week_start": anc.isoformat()}, f"7-day forecast for {len(out)} teams from {len(rows)} daily records", len(rows)
+    return {"teams": out, "scenarios": scen, "week_start": anc.isoformat(), "history_days": len({r["work_date"] for r in rows})}, f"7-day forecast for {len(out)} teams from {len(rows)} daily records", len(rows)
 
 
 def plan_hash(rows: list[dict]) -> str:
@@ -587,9 +589,13 @@ def record_learning_outcome(a: PlanIn):
     run, anc = p["run_id"], context.anchor()
     c, acts = context.load(run), as_actions(plan_rows(a.plan_id), context.anchor())
     targets = sorted({c["slots"][x["to_shift_id"]]["team"] for x in acts if x["to_shift_id"]})
-    crisis = db.one("SELECT crisis_injected x FROM demo_state")["x"]
+    st = db.one("SELECT crisis_injected, mode FROM demo_state")
     days = [anc + timedelta(days=i) for i in range(7)]
-    actual = {t[0]: world.actual_demand(t, days, crisis, run) for t in world.TEAMS}
+    if st["mode"] == "uploaded":
+        last = context.load()["demand"]                      # last week's real demand, not the forecast
+        actual = {t: world.continued_demand(d, t, run) for t, d in last.items()}
+    else:
+        actual = {t[0]: world.actual_demand(t, days, st["crisis_injected"], run) for t in world.TEAMS}
     missed = [m for m in world.actual_absences(list(c["emps"]), run) if m[1] in c["emps"][m[0]]["days"]]
     fc = {t: list(d) for t, d in c["demand"].items()}
     old = context.undo(c, acts)
@@ -619,7 +625,7 @@ def record_learning_outcome(a: PlanIn):
             new = round(max(.8, min(1.25, cur * (1 + .5 * (ratio - 1)))), 3)
             if abs(new - cur) >= .005:
                 conn.execute("UPDATE planning_assumptions SET value=%s,version=version+1,updated_by=%s,updated_at=now() WHERE key=%s", (new, run, f"demand_bias:{dep}"))
-                changes.append({"key": f"demand_bias:{dep}", "from": cur, "to": new, "why": f"Measured demand was {100 * ratio:.0f}% of the forecast; half of the difference is carried forward"})
+                changes.append({"key": f"demand_bias:{dep}", "department": next(x["dept"] for x in c["teams"].values() if x["dept_code"] == dep), "from": cur, "to": new, "why": f"Measured demand was {100 * ratio:.0f}% of the forecast; half of the difference is carried forward"})
                 db.audit("Learning and Feedback", "assumption.updated", f"demand_bias:{dep}", {"from": cur, "to": new, "run": run}, conn)
         lessons = [f"The demand forecast for the affected teams was off by {wape:.1f}% on average.",
                    f"Coverage in the affected teams was {measured['coverage_affected']}% against {pred['coverage_affected']}% predicted, and {nochange['coverage_affected']}% if nothing had changed.",
