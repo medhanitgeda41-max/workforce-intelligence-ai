@@ -77,7 +77,7 @@ export function PlanChanges({ id }: { id: string }) {
   if (!data) return <Loading error={error} />;
   const place = (t: string | null, s: string | null) => (t ? `${t}, ${s?.toLowerCase()}` : "Day off");
   return <Scroll max="420px"><table className="grid-table"><thead><tr><th>Person</th><th>Day</th><th>From</th><th>To</th><th>Why</th></tr></thead>
-    <tbody>{data.changes.map((c: Any) => <tr key={c.seq}><td className="whitespace-nowrap">{c.employee}{c.name && <span className="block text-[13px] text-soft">{c.name}</span>}</td><td className="whitespace-nowrap">{c.date ? day(c.date) : "This week"}</td>
+    <tbody>{data.changes.map((c: Any) => <tr key={c.seq}><td className="whitespace-nowrap">{c.employee}{c.name && c.name !== c.employee && <span className="block text-[13px] text-soft">{c.name}</span>}</td><td className="whitespace-nowrap">{c.date ? day(c.date) : "This week"}</td>
       <td>{c.action === "assign_task" ? "No owner" : place(c.from_team, c.from_shift)}</td><td>{c.action === "assign_task" ? `${c.task_title}` : place(c.to_team, c.to_shift)}</td><td className="min-w-[16rem] text-soft">{c.reason}</td></tr>)}</tbody></table></Scroll>;
 }
 export function useAction() {
