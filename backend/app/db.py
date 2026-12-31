@@ -1,5 +1,6 @@
 """PostgreSQL access. All objects live in the private schema `wfi`."""
 import logging
+import time
 from contextlib import contextmanager
 from datetime import date, datetime
 from decimal import Decimal
@@ -48,7 +49,8 @@ def pool() -> ConnectionPool:
             # prepare_threshold=None keeps us compatible with Supabase's pooler.
             kwargs={"autocommit": True, "row_factory": dict_row, "prepare_threshold": None,
                     "connect_timeout": 15},
-            configure=_configure, check=ConnectionPool.check_connection, open=True, timeout=30)
+            configure=_configure, check=ConnectionPool.check_connection, open=True, timeout=30,
+            reconnect_timeout=30)
     return _pool
 
 
@@ -85,10 +87,27 @@ def audit(actor: str, action: str, target: str | None = None, detail: dict | Non
       (actor, action, target, J(detail or {})), conn)
 
 
+def first_connection(wait_seconds: float = 20, attempts: int = 18):
+    """Connect at start-up. After a password change, Supabase's pooler can refuse everyone for two
+    minutes because the previous copy of the app kept using the old password; wait that out.
+    A password that is really wrong fails at once, so we do not cause the block ourselves."""
+    import psycopg
+    for n in range(attempts):
+        try:
+            return psycopg.connect(settings().database_url, prepare_threshold=None, connect_timeout=15)
+        except psycopg.OperationalError as e:
+            text = str(e)
+            if "password authentication failed" in text and "ECIRCUITBREAKER" not in text:
+                raise RuntimeError("The database rejected the password in DATABASE_URL") from None
+            if "ECIRCUITBREAKER" not in text or n == attempts - 1:
+                raise
+            log.warning("database logins are paused after earlier failures; trying again in %.0f s", wait_seconds)
+            time.sleep(wait_seconds)
+
+
 def migrate():
     """Apply every migration file once, in order."""
-    import psycopg
-    with psycopg.connect(settings().database_url, prepare_threshold=None) as conn:
+    with first_connection() as conn:
         conn.execute("SELECT pg_advisory_xact_lock(724001)")
         conn.execute(f"CREATE SCHEMA IF NOT EXISTS {SCHEMA}")
         conn.execute(f"SET search_path TO {SCHEMA}")
