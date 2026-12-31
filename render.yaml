@@ -12,7 +12,7 @@ services:
     envVars:
       - { key: PYTHON_VERSION, value: 3.13.5 }
       - { key: ENVIRONMENT, value: production }
-      - { key: CORS_ORIGINS, value: "https://workforce-intelligence-ai.vercel.app" }
+      - { key: CORS_ORIGINS, value: "https://workforce-intelligence-ai-snowy.vercel.app,https://workforce-intelligence-ai-daniel-6c39.vercel.app" }
       - { key: DATABASE_URL, sync: false }
       - { key: JWT_SECRET, generateValue: true }
       - { key: ADMIN_ACCESS_CODE, generateValue: true }
