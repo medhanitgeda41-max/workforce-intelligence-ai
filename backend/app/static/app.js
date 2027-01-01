@@ -86,7 +86,8 @@ function data() {
   <section class="card stack"><div class="row between"><h2>What to upload</h2><a class="button" href="/api/template">Download the blank Excel file</a></div>
     <div>${need(c.employees, "1. Employees", c.employees ? plural(c.employees, "employee") + " saved" : "Needed", "Name and department for each person. Better with: ID, job role, skills, weekly hours, hourly pay, other departments the person can work in.")}
     ${need(ready(), "2. Daily work", c.work_days ? `${day(c.work_from)} to ${day(c.work_to)}${short.length ? `. <span class="red">${short.map(([d, n]) => `${esc(d)} has ${n} of 35 days`).join(", ")}</span>` : ""}` : "Needed for the forecast", "Date, department and hours of work that day. At least 35 days. Add the new days every week.")}
-    ${need(c.tasks, "3. Open tasks", c.tasks ? plural(c.tasks, "open task") : "Optional", "Extra jobs on top of the normal work: task, department, hours, skill needed.")}</div>
+    ${need(c.tasks, "3. Open tasks", c.tasks ? plural(c.tasks, "open task") : "Optional", "Extra jobs on top of the normal work: task, department, hours, skill needed.")}
+    ${need(S.attendance.length, "4. Daily attendance", S.attendance.length ? `Newest list: ${day(S.attendance[0].day)}` : "Every day, after the employees are saved", "Who was present, late, absent or on leave. It has its own box below.")}</div>
     <p class="soft">Your own Excel or CSV files work too. Other headings are fine: “Emp No.” is understood as employee ID and “Dept” as department.</p>
     <form data-form="read" class="row"><input type="file" id="files" aria-label="Excel or CSV files" accept=".xlsx,.csv,.tsv" multiple required><button class="main" ${off()}>${busy ? "Reading…" : "Check the files"}</button></form>
     ${preview ? check() : ""}</section>
@@ -105,7 +106,7 @@ function check() {
     <div class="row"><button class="main" data-do="store" ${good ? off() : "disabled"}>${busy ? "Saving…" : "Save " + (["employees", "work", "tasks"].filter(k => preview.counts[k]).map(k => ({ employees: plural(preview.counts[k].rows, "employee"), work: plural(preview.counts[k].rows, "row") + " of daily work", tasks: plural(preview.counts[k].rows, "task") }[k])).join(", ") || "nothing")}</button><button data-do="drop">Cancel</button></div></div>`;
 }
 function attendance() {
-  if (!S.counts.employees) return "";
+  if (!S.counts.employees) return `<section class="card stack"><h2>Daily attendance</h2><p class="soft">Here you upload who came to work each day, as a photo, Excel or CSV file.</p><p class="warn">Save your employees in the box above first. Then the upload for attendance opens here, because the names are checked against your employees.</p></section>`;
   const deps = [...new Set(S.employees.map(e => e.department))];
   const open = list && list.people.some(p => !p.status), differs = list && (!list.department_ok || list.people.some(p => p.date !== listForm.calendar));
   return `<section class="card stack"><div class="row between"><h2>Daily attendance</h2><a class="button" href="/api/attendance/template?day=${listForm.calendar}">Download the list for ${day(listForm.calendar)}</a></div>
