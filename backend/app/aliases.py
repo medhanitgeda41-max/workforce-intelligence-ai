@@ -17,7 +17,7 @@ from functools import lru_cache
 F = lambda label, need, typ, *names: {"label": label, "required": need, "type": typ, "aliases": names}
 NUMBER = F("Employee ID", False, "id", "employee id", "employee number", "employee code", "staff id", "staff number", "staff code", "worker id", "worker number", "personnel number", "payroll number",
            "badge number", "badge id", "badge", "file number", "associate id", "team member id", "colleague id", "crew id", "user id", "person id", "id", "رقم الموظف", "الرقم الوظيفي", "كود الموظف", "رقم العامل")
-NAME = F("Name", False, "text", "name", "full name", "employee name", "staff name", "worker name", "employee", "staff", "person", "colleague", "الاسم", "اسم الموظف", "اسم العامل")
+NAME = F("Name", False, "text", "name", "full name", "employee name", "staff name", "worker name", "employee", "staff", "person", "colleague", "worker", "member", "team member", "crew member", "associate", "name of employee", "اسم", "الاسم", "اسم الموظف", "اسم العامل")
 DEPARTMENT = F("Department", True, "text", "department", "department name", "division", "business unit", "function", "directorate", "branch", "area", "section", "unit", "outlet", "ward", "cost centre", "القسم", "الإدارة", "الادارة", "الوحدة")
 TEAM = F("Team", False, "text", "team", "team name", "crew", "crew name", "group", "work group", "squad", "sub department", "desk", "الفريق", "القسم الفرعي", "المجموعة")
 ROLE = F("Job role", False, "text", "job role", "role", "job title", "title", "position", "designation", "occupation", "job", "المسمى الوظيفي", "الوظيفة", "المنصب")
@@ -25,20 +25,20 @@ DATE = F("Date", True, "date", "date", "day", "work date", "working date", "cale
 
 KINDS = {
     "employees": {"label": "Employees", "names": ("employees", "staff", "staff list", "workforce", "people", "personnel", "headcount", "team members", "الموظفين", "الموظفون"), "fields": {
-        "name": {**NAME, "required": True}, "number": NUMBER, "department": DEPARTMENT, "team": TEAM, "role": ROLE,
-        "skills": F("Skills", False, "any", "skills", "skill", "competencies", "qualifications", "certifications", "capabilities", "expertise", "trained in", "المهارات", "المهارة"),
-        "available_hours": F("Weekly hours", False, "number", "weekly hours", "hours per week", "available hours", "contract hours", "contracted hours", "working hours", "hours", "ساعات العمل الأسبوعية"),
+        "name": {**NAME, "required": True}, "first_name": F("First name", False, "text", "first name", "given name", "forename", "الاسم الأول"), "last_name": F("Last name", False, "text", "last name", "surname", "family name", "اسم العائلة"), "number": NUMBER, "department": DEPARTMENT, "team": TEAM, "role": ROLE,
+        "skills": F("Skills", False, "any", "skills", "skill", "competencies", "qualifications", "certifications", "capabilities", "expertise", "trained in", "skillset", "skill set", "competency", "المهارات", "المهارة"),
+        "available_hours": F("Weekly hours", False, "number", "weekly hours", "hours per week", "available hours", "contract hours", "contracted hours", "working hours", "hours", "weekly contract hours", "contract hours per week", "ساعات العمل الأسبوعية"),
         "hourly_cost": F("Hourly pay", False, "number", "hourly pay", "hourly cost", "hourly rate", "rate per hour", "pay rate", "rate", "wage", "hourly wage", "cost per hour", "أجر الساعة", "الأجر بالساعة"),
         "monthly_pay": F("Monthly pay", False, "number", "monthly pay", "monthly salary", "salary", "basic salary", "gross salary", "pay per month", "الراتب", "الراتب الشهري"),
         "also": F("Can also work in", False, "any", "can also work in", "also works in", "other departments", "second department", "cross trained", "cross trained in", "backup department", "can help in")}},
     "work": {"label": "Daily work", "names": ("daily work", "work", "work history", "workload", "demand", "volume", "activity", "حجم العمل"), "fields": {
         "department": DEPARTMENT, "date": DATE,
-        "hours": F("Hours of work", True, "number", "hours of work", "hours of work needed", "work hours needed", "work hours", "hours worked", "hours", "required hours", "demand hours", "demand", "workload", "workload hours", "hours needed", "hours required", "labour hours", "total hours", "ساعات العمل المطلوبة", "ساعات العمل")}},
+        "hours": F("Hours of work", True, "number", "hours of work", "hours of work needed", "work hours needed", "work hours", "hours worked", "hours", "required hours", "demand hours", "demand", "workload", "workload hours", "hours needed", "hours required", "labour hours", "total hours", "man hours", "manhours", "staff hours", "total work hours", "total labour hours", "service hours", "ساعات العمل المطلوبة", "ساعات العمل")}},
     "tasks": {"label": "Open tasks", "names": ("tasks", "open tasks", "tickets", "jobs", "work orders", "cases", "requests", "projects", "المهام"), "fields": {
-        "title": F("Task", True, "text", "task", "task name", "title", "subject", "description", "summary", "ticket", "work order", "job name", "project", "المهمة", "الوصف"), "department": DEPARTMENT,
+        "title": F("Task", True, "text", "task", "task name", "title", "subject", "description", "summary", "ticket", "work order", "job name", "job", "activity", "project", "المهمة", "الوصف"), "department": DEPARTMENT,
         "hours_required": F("Hours required", True, "number", "hours required", "estimated hours", "hours", "effort", "effort hours", "duration", "estimate", "planned hours", "hours needed", "الساعات المقدرة"),
         "hours_completed": F("Hours done", False, "number", "hours done", "hours completed", "completed hours", "hours spent", "progress hours", "actual hours"),
-        "required_skill": F("Skill needed", False, "text", "skill needed", "required skill", "skill required", "skill", "needs skill", "المهارة المطلوبة"),
+        "required_skill": F("Skill needed", False, "text", "skill needed", "required skill", "skill required", "skill", "needs skill", "expertise", "expertise needed", "trade", "المهارة المطلوبة"),
         "priority": F("Priority", False, "text", "priority", "urgency", "importance", "severity", "الأولوية")}}}
 # A day's attendance list is uploaded in its own box, so it is not one of the files above.
 ATTENDANCE = {"label": "Attendance", "names": ("attendance",), "fields": {
@@ -230,6 +230,8 @@ def sheet_kind(name: str, headers: list[str], columns: list[list]) -> tuple[str 
     for kind, spec in KINDS.items():
         m = match_columns(kind, headers, columns)
         got = {c["field"]: c["confidence"] for c in m if c["field"]}
+        if "first_name" in got:
+            got.setdefault("name", got["first_name"])
         req = [f for f, s in spec["fields"].items() if s["required"]]
         named = max(similarity(norm(name), norm(a)) for a in spec["names"])
         need = sum(got.get(f, 0) for f in req) / len(req)

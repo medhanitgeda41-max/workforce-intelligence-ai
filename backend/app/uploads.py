@@ -101,20 +101,33 @@ def text(v, n: int) -> str:
     if isinstance(v, float) and v.is_integer():
         v = int(v)
     v = re.sub(r"[\x00-\x1f<>]+", " ", str(v if v is not None else "")).strip()[:n]
-    return "" if v.lower() in ("null", "none", "-", "n/a") else v
+    return "" if v.lower() in ("null", "none", "-", "n/a", "'") else v
 
 
 def head(v) -> str:
     return re.sub(r"\s+", " ", text(v, 80))
 
 
-def recognise(tables: list[dict], fixed: dict) -> list[dict]:
+def unfold(t: dict, known: A.Names) -> dict:
+    """A table with one column per department becomes one row per department and day.
+
+    Only when a date column is followed by headings that are departments of this company, so nothing is guessed."""
+    values = [[r[1][j] for r in t["rows"][:60]] for j in range(len(t["headers"]))]
+    dates = [j for j, v in enumerate(values) if (A.fits("date", v) or 0) >= .9]
+    deps = {j: d for j, h in enumerate(t["headers"]) if j not in dates and (d := known.find(h, False)) and (A.fits("number", values[j]) or 0) >= .9}
+    if len(dates) != 1 or len(deps) < 2:
+        return t
+    return {"name": t["name"], "headers": ["Date", "Department", "Hours of work"], "rows": [(no, [r[dates[0]], d, r[j]]) for no, r in t["rows"] for j, d in deps.items() if not A.blank(r[j])]}
+
+
+def recognise(tables: list[dict], fixed: dict, expect: str = "") -> list[dict]:
     """What is each sheet, and what is each column? `fixed` holds the person's own corrections and always wins."""
     out = []
     for t in tables:
         sample = [[r[1][j] for r in t["rows"][:60]] for j in range(len(t["headers"]))]
         choice = fixed.get(t["name"], {})
         kind, _ = A.sheet_kind(t["name"], t["headers"], sample)
+        kind = kind or (expect if len(tables) == 1 and expect in A.KINDS else None)
         kind = choice["kind"] if choice.get("kind") in (*A.KINDS, "") else kind
         cols = A.match_columns(kind, t["headers"], sample) if kind else [{"header": h, "field": None, "how": "none"} for h in t["headers"]]
         fields = A.KINDS[kind]["fields"] if kind else {}
@@ -137,7 +150,7 @@ def recognise(tables: list[dict], fixed: dict) -> list[dict]:
                         other.update(field=None, how="none")
                 c.update(field=f if f in fields else None, how="you")
         got = {c["field"] for c in cols}
-        if kind == "employees" and "number" in got:
+        if kind == "employees" and ("number" in got or "first_name" in got):
             got.add("name")                             # a staff number alone is enough to know a person
         if "team" in got:
             got.add("department")                       # a company that only has teams: the team is the department
@@ -165,10 +178,17 @@ def names_in(db, org_id: int) -> A.Names:
     return n
 
 
-def upload(db, org_id: int, files: list[tuple[str, bytes]], fixed: dict, save: bool) -> dict:
+def upload(db, org_id: int, files: list[tuple[str, bytes]], fixed: dict, save: bool, expect: str = "") -> dict:
     """Read the files and say what was understood. With `save`, store it in the same step."""
-    sheets = recognise(read_sheets(files), fixed)
-    notes: list[str] = []
+    tables, known = read_sheets(files), names_in(db, org_id)
+    sheets = recognise(tables, fixed, expect)
+    for s in sheets:                                    # departments in an employee list of the same upload count too
+        for _, get in rows_of(s) if s["kind"] == "employees" else ():
+            known.find(head(get("department")), True)
+    wide = [unfold(t, known) for t in tables]
+    if any(a is not b for a, b in zip(wide, tables)):
+        sheets = recognise(wide, fixed, expect)
+    notes = [f"In '{t['name']}' these columns are not departments of yours and were left out: {', '.join(rest)}." for t, w in zip(tables, wide) if w is not t and (rest := [h for h in t["headers"][1:] if not known.find(h, False)])]
     counts: dict = {}
     usable = [s for s in sheets if s["kind"] and not s["missing"]]
     names = names_in(db, org_id)
@@ -203,7 +223,7 @@ def put_employees(db, org_id, sheets, names, notes) -> dict:
     for s in sheets:
         for no, get in rows_of(s):
             number, dep = A.to_id(get("number")) or "", names.find(head(get("department")), True)
-            name = text(get("name"), 100) or number
+            name = text(get("name"), 100) or " ".join(x for f in ("first_name", "last_name") if (x := text(get(f), 50))) or number
             if not name or not dep:
                 bad.append(no)
                 continue
@@ -492,7 +512,7 @@ def book(sheets: list[tuple[str, list[str], list[list], str | None]]) -> bytes:
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill
     from openpyxl.utils import get_column_letter
-    safe = lambda v: "'" + v if isinstance(v, str) and v[:1] in "=+-@" else v          # a name must never become a formula
+    safe = lambda v: "'" + v if isinstance(v, str) and v[:1] in tuple("=+-@") else v          # a name must never become a formula
     wb = Workbook()
     wb.remove(wb.active)
     for name, top, rows, note in sheets:
@@ -517,14 +537,66 @@ def book(sheets: list[tuple[str, list[str], list[list], str | None]]) -> bytes:
     return f.getvalue()
 
 
-def company_template() -> bytes:
-    return book([
+def company_template(kind: str) -> bytes:
+    return book([s for s in [
         ("Employees", ["Employee ID", "Name", "Department", "Team", "Job role", "Skills", "Weekly hours", "Hourly pay", "Can also work in"], [],
          "One row per person. Needed: name and department. Skills and other departments: separate with commas."),
         ("Daily work", ["Date", "Department", "Hours of work"], [], "One row per department per day: how many hours of work there really were. At least 35 days, up to the newest day you have."),
-        ("Open tasks", ["Task", "Department", "Skill needed", "Hours required", "Hours done", "Priority"], [], "Optional. Extra jobs on top of the normal daily work.")])
+        ("Open tasks", ["Task", "Department", "Skill needed", "Hours required", "Hours done", "Priority"], [], "Extra jobs on top of the normal daily work.")] if s[0] == A.KINDS[kind]["label"]])
 
 
 def attendance_template(db, org_id: int, day: date) -> bytes:
     staff = db.scalars(select(Employee).where(Employee.org_id == org_id, Employee.active).order_by(Employee.department, Employee.name)).all()
     return book([("Attendance", ["Employee ID", "Name", "Department", "Date", "Status"], [[e.number, e.name, e.department, day, None] for e in staff], "Status: Present, Late, Absent or Leave")])
+
+
+def employee_list(db, org_id: int) -> bytes:
+    """The saved employees, in the same form as the blank file, to change in Excel and upload again."""
+    staff = db.scalars(select(Employee).where(Employee.org_id == org_id, Employee.active).order_by(Employee.department, Employee.name)).all()
+    return book([("Employees", ["Employee ID", "Name", "Department", "Team", "Job role", "Skills", "Weekly hours", "Hourly pay", "Can also work in"],
+                  [[e.number, e.name, e.department, e.team, e.role, e.skills, e.available_hours, e.hourly_cost, e.also] for e in staff], None)])
+
+
+# ---------------------------------------------------------------- changes typed on the page
+def write_employee(db, org_id: int, e: Employee | None, b) -> Employee:
+    """Add one person, or change one."""
+    names = names_in(db, org_id)
+    dep, name, number = names.find(head(b.department), True), text(b.name, 100), A.to_id(b.number) or ""
+    if not dep or not name:
+        raise BadFile("A name and a department are needed.")
+    others = db.scalars(select(Employee).where(Employee.org_id == org_id, Employee.id != (e.id if e else 0))).all()
+    if number and (x := next((x for x in others if A.to_id(x.number) == number), None)):
+        raise BadFile(f"The ID {number} already belongs to {x.name}{'' if x.active else ', who was removed'}.")
+    limit = db.get(Organisation, org_id).max_week_hours
+    if b.hours > limit:
+        raise BadFile(f"{b.hours:g} hours a week is above your limit of {limit:g}.")
+    if not e:
+        if not number and any(x.active and A.norm(x.name) == A.norm(name) and x.department == dep for x in others):
+            raise BadFile(f"{name} is already in {dep}. Give this person an ID to keep them apart.")
+        if sum(x.active for x in others) >= MAX_PEOPLE:
+            raise BadFile(f"The limit is {MAX_PEOPLE} employees.")
+        e = Employee(org_id=org_id)
+        db.add(e)
+    e.name, e.number, e.department, e.team, e.role, e.active = name, number[:40], dep, head(b.team), head(b.role), True
+    e.skills = ", ".join(dict.fromkeys(x for p in b.skills.split(",") if (x := head(p))))[:1000]
+    e.also = ", ".join(dict.fromkeys(d for p in b.also if (d := names.find(p, False)) and d != dep))[:400]
+    e.available_hours, e.hourly_cost = b.hours, b.pay
+    db.flush()
+    return e
+
+
+def write_work(db, org_id: int, day: date, hours: dict[str, float]):
+    """One day's hours of work per department, typed by hand."""
+    if day > date.today():
+        raise BadFile("This day has not happened yet.")
+    names = names_in(db, org_id)
+    old = {w.department: w for w in db.scalars(select(WorkDay).where(WorkDay.org_id == org_id, WorkDay.day == day))}
+    for d, h in hours.items():
+        dep = names.find(d, False)
+        if not dep or not 0 <= h <= 20_000:
+            raise BadFile("Use your own departments and hours from 0 to 20,000.")
+        if dep in old:
+            old[dep].hours = h
+        else:
+            old[dep] = WorkDay(org_id=org_id, department=dep, day=day, hours=h)
+            db.add(old[dep])

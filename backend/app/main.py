@@ -19,7 +19,7 @@ from sqlalchemy.exc import OperationalError
 
 from . import agents, auth, chat, llm, planning as P, uploads as U
 from .auth import Me, limit, me
-from .db import Approval, Attendance, Employee, Event, Organisation, Plan, Run, SessionLocal, Task, WorkDay, clear_data, init_db
+from .db import Approval, Assignment, Attendance, Employee, Event, Organisation, Plan, Run, SessionLocal, Task, WorkDay, clear_data, init_db
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 for name in ("httpx", "httpx2", "openai"):
@@ -132,14 +132,14 @@ def run_view(db, org_id: int) -> dict | None:
             "agents": [{"key": k, "name": v[0], "status": done[k].status if k in done else "idle", "message": done[k].message if k in done else "", "evidence": json.loads(done[k].evidence or "{}") if k in done else {}} for k, v in agents.AGENTS.items()]}
 
 
-def plan_view(db, org_id: int, p: Plan, who: dict, tasks: dict) -> dict:
+def plan_view(db, org_id: int, p: Plan, who: dict, tasks: dict, gone=frozenset()) -> dict:
     d = json.loads(p.payload)
     people: dict = {}
     for a in d["allocations"]:
         e = people.setdefault(a["employee_id"], {"name": who.get(a["employee_id"], "Former employee"), "department": a["home"], "hours": 0, "days": [None] * 7})
         e["days"][d["days"].index(a["day"])] = {"department": a["department"], "hours": a["hours"], "extra": a["overtime"], "tasks": [tasks.get(t, "Task") for t, _ in a["tasks"]]}
         e["hours"] = round(e["hours"] + a["hours"], 1)
-    return {"id": p.id, "title": p.title, "summary": p.summary, "status": p.status, "recommended": p.recommended, "rows": sorted(people.values(), key=lambda r: (r["department"], r["name"])),
+    return {"id": p.id, "title": p.title, "summary": p.summary, "status": p.status, "recommended": p.recommended, "gone": sorted(who.get(i, "Former employee") for i in people if i in gone or i not in who), "rows": sorted(people.values(), key=lambda r: (r["department"], r["name"])),
             **{k: d[k] for k in ("days", "need", "have", "coverage", "short_hours", "cost", "hours", "overtime_hours", "helper_shifts", "free_hours", "pay_known", "people", "proven")}}
 
 
@@ -162,11 +162,17 @@ def state(request: Request):
         for day, dep, status, k in seen:
             if (day, dep) in attendance or len(attendance) < 10:
                 attendance.setdefault((day, dep), {"day": day.isoformat(), "department": dep, "present": 0, "late": 0, "absent": 0, "leave": 0})[status] = k
+        recent: dict = {}
+        if days[2]:
+            for w in db.scalars(select(WorkDay).where(WorkDay.org_id == m.org_id, WorkDay.day > days[2] - timedelta(days=7))):
+                recent.setdefault(w.day.isoformat(), {})[w.department] = w.hours
+        gone = {e.id for e in staff if not e.active}
         who, names = {e.id: e.name for e in staff}, {t.id: t.title for t in tasks}
         return {"me": {"name": m.name, "email": m.email, "company": m.company, "demo": m.demo}, "rules": {"max_week_hours": org.max_week_hours, "overtime_rate": org.overtime_rate}, "ai": llm.name(),
                 "counts": {"employees": sum(e.active for e in staff), "work_days": days[0], "work_from": days[1], "work_to": days[2], "tasks": sum(t.status == "open" for t in tasks), "attendance": len(attendance)},
-                "employees": [{"name": e.name, "number": e.number, "department": e.department, "team": e.team, "role": e.role, "skills": e.skills, "hours": e.available_hours, "pay": e.hourly_cost, "also": e.also} for e in staff if e.active],
-                "picture": P.situation(db, m.org_id), "run": run, "plans": [plan_view(db, m.org_id, p, who, names) for p in plans], "attendance": list(attendance.values())}
+                "employees": [{"id": e.id, "active": e.active, "name": e.name, "number": e.number, "department": e.department, "team": e.team, "role": e.role, "skills": e.skills, "hours": e.available_hours, "pay": e.hourly_cost, "also": P.split(e.also)} for e in staff],
+                "tasks": [{"id": t.id, "title": t.title, "department": t.department, "skill": t.required_skill, "hours": t.hours_required, "done": t.hours_completed, "priority": t.priority} for t in tasks if t.status == "open"], "work": recent,
+                "picture": P.situation(db, m.org_id), "run": run, "plans": [plan_view(db, m.org_id, p, who, names, gone) for p in plans], "attendance": list(attendance.values())}
 
 
 @app.get("/api/run")
@@ -184,7 +190,7 @@ def not_busy(db, m: Me):
 
 
 @app.post("/api/upload")
-def upload(request: Request, files: list[UploadFile] = File(...), fix: str = Form("{}"), save: bool = Form(False), m: Me = Depends(me)):
+def upload(request: Request, files: list[UploadFile] = File(...), fix: str = Form("{}"), save: bool = Form(False), expect: str = Form(""), m: Me = Depends(me)):
     limit(request, "upload", 60, 600)
     try:
         fixed = json.loads(fix)
@@ -196,7 +202,7 @@ def upload(request: Request, files: list[UploadFile] = File(...), fix: str = For
         raise HTTPException(422, "This is a photo. Attendance photos go in the Daily attendance box.")
     with SessionLocal() as db:
         not_busy(db, m)
-        return U.upload(db, m.org_id, data, fixed, save)
+        return U.upload(db, m.org_id, data, fixed, save, expect)
 
 
 @app.get("/api/fields")
@@ -205,8 +211,104 @@ def fields(m: Me = Depends(me)):
 
 
 @app.get("/api/template")
-def template(m: Me = Depends(me)):
-    return Response(U.company_template(), media_type=XLSX, headers={"Content-Disposition": 'attachment; filename="Company data to fill in.xlsx"'})
+def template(kind: Literal["employees", "work", "tasks"], m: Me = Depends(me)):
+    return Response(U.company_template(kind), media_type=XLSX, headers={"Content-Disposition": f'attachment; filename="{U.A.KINDS[kind]["label"]} to fill in.xlsx"'})
+
+
+# ---------------------------------------------------------------- employees, work and tasks changed on the page
+class EmployeeForm(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    department: str = Field(min_length=1, max_length=80)
+    number: str = Field("", max_length=40)
+    team: str = Field("", max_length=80)
+    role: str = Field("", max_length=80)
+    skills: str = Field("", max_length=1000)
+    hours: float = Field(40, ge=1, le=60)
+    pay: float | None = Field(None, gt=0, le=10_000)
+    also: list[str] = Field([], max_length=30)
+
+
+def mine(db, table, row_id: int, m: Me):
+    row = db.scalar(select(table).where(table.id == row_id, table.org_id == m.org_id))
+    if not row:
+        raise HTTPException(404, "This entry no longer exists. Reload the page.")
+    return row
+
+
+@app.get("/api/employees/excel")
+def employees_excel(m: Me = Depends(me)):
+    with SessionLocal() as db:
+        return Response(U.employee_list(db, m.org_id), media_type=XLSX, headers={"Content-Disposition": 'attachment; filename="Employees.xlsx"'})
+
+
+@app.post("/api/employees")
+def add_employee(b: EmployeeForm, m: Me = Depends(me)):
+    with SessionLocal() as db:
+        not_busy(db, m)
+        e = U.write_employee(db, m.org_id, None, b)
+        db.commit()
+        return {"id": e.id}
+
+
+@app.put("/api/employees/{employee_id}")
+def change_employee(employee_id: int, b: EmployeeForm, m: Me = Depends(me)):
+    with SessionLocal() as db:
+        not_busy(db, m)
+        U.write_employee(db, m.org_id, mine(db, Employee, employee_id, m), b)
+        db.commit()
+    return {"ok": True}
+
+
+@app.delete("/api/employees/{employee_id}")
+def remove_employee(employee_id: int, forever: bool = False, m: Me = Depends(me)):
+    """Removing keeps the attendance history and can be undone. `forever` deletes the person and the history."""
+    with SessionLocal() as db:
+        not_busy(db, m)
+        e = mine(db, Employee, employee_id, m)
+        open_shifts = db.scalars(select(Assignment).where(Assignment.employee_id == e.id, Assignment.day >= date.today())).all()
+        days = len({a.day for a in open_shifts})
+        for a in open_shifts:
+            db.delete(a)
+        db.flush()
+        if forever:
+            db.delete(e)
+        else:
+            e.active, e.assigned_hours = False, 0
+        db.commit()
+    return {"open_shifts": days}
+
+
+@app.post("/api/employees/{employee_id}/restore")
+def restore_employee(employee_id: int, m: Me = Depends(me)):
+    with SessionLocal() as db:
+        not_busy(db, m)
+        mine(db, Employee, employee_id, m).active = True
+        db.commit()
+    return {"ok": True}
+
+
+class WorkForm(BaseModel):
+    day: date
+    hours: dict[str, float] = Field(min_length=1, max_length=40)
+
+
+@app.post("/api/work")
+def add_work(b: WorkForm, m: Me = Depends(me)):
+    with SessionLocal() as db:
+        not_busy(db, m)
+        U.write_work(db, m.org_id, b.day, b.hours)
+        db.commit()
+    return {"ok": True}
+
+
+@app.post("/api/tasks/{task_id}/done")
+def finish_task(task_id: int, m: Me = Depends(me)):
+    with SessionLocal() as db:
+        not_busy(db, m)
+        t = mine(db, Task, task_id, m)
+        t.status, t.hours_completed = "completed", t.hours_required
+        db.commit()
+    return {"ok": True}
 
 
 @app.get("/api/attendance/template")
@@ -302,6 +404,8 @@ def decision(plan_id: int, b: Decision, m: Me = Depends(me)):
             raise HTTPException(404, "Plan not found.")
         if p.status != "proposed":
             raise HTTPException(409, "This plan is no longer waiting for a decision.")
+        if b.decision == "approve" and (bad := P.check_plan(db, m.org_id, json.loads(p.payload))):
+            raise HTTPException(409, f"Something changed since this plan was made: {bad[0]} Start the agents again for a new plan.")
         p.status = "approved" if b.decision == "approve" else "rejected"
         if b.decision == "approve":
             for other in db.scalars(select(Plan).where(Plan.run_id == p.run_id, Plan.id != p.id, Plan.status == "proposed")):

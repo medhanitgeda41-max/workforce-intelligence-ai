@@ -133,7 +133,7 @@ def test_own_column_choice(client):
 
 def test_bad_files(client):
     assert up(client, b"not excel").status_code == 422 and up(client, b"\x89PNG\r\n\x1a\nxx", name="a.png").status_code == 422
-    assert client.get("/api/template").content[:2] == b"PK"
+    assert client.get("/api/template?kind=work").content[:2] == b"PK"
     with_future = f"Date,Department,Hours of work\n{date.today() + timedelta(days=3)},Store,5\n".encode()
     assert up(client, with_future, name="w.csv").status_code == 422
 
@@ -282,3 +282,80 @@ def test_small_and_empty_cases(client):
     client.post("/api/run")
     s = state(client)
     assert s["plans"] and s["plans"][0]["cost"] is None and s["run"]["status"] == "waiting for approval"
+
+
+# employees on the page -----------------------------------------------
+def test_manage_employees(ready, new):
+    form = {"name": "New Person", "department": "front desk", "hours": 40, "skills": "Reception", "also": ["Maintenance", "Nowhere"]}
+    i = ready.post("/api/employees", json=form).json()["id"]
+    e = next(x for x in state(ready)["employees"] if x["id"] == i)
+    assert e["department"] == "Front Desk" and e["also"] == ["Maintenance"]
+    assert ready.post("/api/employees", json=form).status_code == 422                      # the same person twice
+    assert ready.put(f"/api/employees/{i}", json={**form, "number": "H101"}).status_code == 422   # somebody else's ID
+    assert ready.put(f"/api/employees/{i}", json={**form, "hours": 60}).status_code == 422
+    assert ready.put(f"/api/employees/{i}", json={**form, "department": "Maintenance", "pay": 33}).status_code == 200
+    other = new()
+    assert other.delete(f"/api/employees/{i}").status_code == other.put(f"/api/employees/{i}", json=form).status_code == other.post(f"/api/employees/{i}/restore").status_code == 404
+    ready.delete(f"/api/employees/{i}")
+    assert state(ready)["counts"]["employees"] == 39
+    ready.post(f"/api/employees/{i}/restore")
+    assert state(ready)["counts"]["employees"] == 40
+    ready.delete(f"/api/employees/{i}?forever=true")
+    assert len(state(ready)["employees"]) == 39
+    assert ready.get("/api/employees/excel").content[:2] == b"PK"
+
+
+def test_removed_person_cannot_be_in_an_approved_plan(ready):
+    ready.post("/api/run")
+    s = state(ready)
+    gone = s["employees"][0]
+    ready.delete(f"/api/employees/{gone['id']}")
+    p = s["plans"][0]["id"]
+    r = ready.post(f"/api/plans/{p}/decision", json={"decision": "approve"})
+    assert r.status_code == 409 and "Start the agents again" in r.json()["detail"] and gone["name"] in state(ready)["plans"][0]["gone"]
+
+
+def test_removing_opens_the_saved_shifts(ready):
+    ready.post("/api/run")
+    p = state(ready)["plans"][0]["id"]
+    ready.post(f"/api/plans/{p}/decision", json={"decision": "approve"}), ready.post(f"/api/plans/{p}/execute")
+    assert ready.delete(f"/api/employees/{state(ready)['employees'][0]['id']}").json()["open_shifts"] >= 4
+
+
+def test_downloaded_list_can_be_uploaded_again(ready):
+    before = state(ready)["employees"]
+    assert up(ready, ready.get("/api/employees/excel").content).json()["counts"]["employees"]["new"] == 0
+    assert state(ready)["employees"] == before
+
+
+def test_work_typed_by_hand_and_tasks(ready):
+    today = date.today().isoformat()
+    assert ready.post("/api/work", json={"day": today, "hours": {"Front Desk": 70, "Housekeeping": 99.5}}).status_code == 200
+    s = state(ready)
+    assert s["work"][today] == {"Front Desk": 70, "Housekeeping": 99.5} and s["counts"]["work_days"] == 282
+    assert ready.post("/api/work", json={"day": today, "hours": {"Nowhere": 5}}).status_code == 422
+    assert ready.post("/api/work", json={"day": (date.today() + timedelta(days=1)).isoformat(), "hours": {"Front Desk": 5}}).status_code == 422
+    ready.post(f"/api/tasks/{s['tasks'][0]['id']}/done")
+    assert state(ready)["counts"]["tasks"] == 2
+
+
+@pytest.mark.parametrize("csv,kind,want", [
+    ("Sr No,Worker,Branch,Line Manager,Phone No\n1,Amal Said,Store,Omar,050\n2,Ben Ode,Cafe,Omar,051\n", "employees", {"Worker": "name", "Branch": "department", "Line Manager": None, "Phone No": None, "Sr No": None}),
+    ("First Name,Last Name,Dept\nAmal,Said,Store\nBen,Ode,Cafe\n", "employees", {"First Name": "first_name", "Last Name": "last_name", "Dept": "department"}),
+    ("Day,Unit,Man hours,Customers\n2026-11-01,Store,40,300\n2026-11-02,Store,30,200\n", "work", {"Man hours": "hours", "Customers": None}),
+    ("Item,Cost,Supplier\nChairs,300,Shop\nDesk,500,Shop\n", "", {"Item": None, "Cost": None, "Supplier": None})])
+def test_headings_are_recognised_but_never_guessed(client, csv, kind, want):
+    s = up(client, csv.encode(), save=False, name="x.csv").json()["sheets"][0]
+    got = {c["header"]: c["field"] for c in s["columns"]}
+    assert s["kind"] == kind and got == {**got, **want}
+
+
+def test_one_column_per_department(ready):
+    raw = f"Date,Front Desk,Housekeeping,Customers\n{C.LAST},61,81,400\n{C.LAST - timedelta(days=1)},62,82,500\n".encode()
+    r = up(ready, raw, name="wide.csv").json()
+    assert r["counts"]["work"]["rows"] == 4 and "Customers" in " ".join(r["notes"]) and state(ready)["work"][C.LAST.isoformat()]["Front Desk"] == 61
+
+
+def test_empty_cells_stay_empty():
+    t = U.read_sheets(U.book([("Employees", ["Name", "Team"], [["Amal", ""], ["=1+1", "x"]], None)]))[0]
+    assert [r for _, r in t["rows"]] == [["Amal", None], ["'=1+1", "x"]]
