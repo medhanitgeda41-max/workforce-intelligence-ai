@@ -58,6 +58,13 @@ KINDS = {
     "budgets": {"label": "Budgets", "required": False, "names": ("budgets", "budget", "department budgets", "الميزانية"), "fields": {
         "department": F("Department", True, "text", "department", "department name", "division", "business unit", "القسم", "الإدارة"),
         "weekly_budget": F("Weekly budget", True, "number", "weekly budget", "budget", "budget per week", "staff budget", "labour budget", "الميزانية الأسبوعية", "الميزانية")}}}
+# A day's attendance list. It is uploaded on its own page, so it is not one of the company's files above.
+ATTENDANCE = {"label": "Attendance", "required": False, "names": ("attendance", "attendance sheet", "daily attendance", "time sheet", "timesheet", "الحضور"), "fields": {
+    "employee_id": {**EMP_ID, "required": False}, "team": {**TEAM, "required": False}, "date": {**DATE("attendance date", "shift date"), "required": False},
+    "status": F("Status", False, "text", "status", "attendance", "attendance status", "present or absent", "presence", "remarks", "الحالة", "الحضور"),
+    "time_in": F("Time in", False, "any", "time in", "in", "check in", "clock in", "punch in", "arrival", "in time", "وقت الحضور", "وقت الدخول"),
+    "time_out": F("Time out", False, "any", "time out", "out", "check out", "clock out", "punch out", "departure", "out time", "وقت الانصراف", "وقت الخروج"),
+    "role": KINDS["employees"]["fields"]["role"]}}
 # Personal details the planner does not need. They are recognised so they can be left out.
 PERSONAL = ("name", "full name", "employee name", "staff name", "first name", "last name", "surname", "family name", "middle name", "email", "email address", "phone", "phone number", "mobile", "mobile number", "telephone", "address",
             "home address", "date of birth", "birth date", "dob", "age", "gender", "sex", "nationality", "passport", "passport number", "emirates id", "national id", "visa number", "visa", "iban", "bank account", "religion", "marital status",
@@ -212,7 +219,7 @@ def fits(typ: str, values: list) -> float | None:
         return None
     dp = date_parser(v)
     test = {"date": lambda x: dp(x) is not None, "number": lambda x: to_number(x) is not None, "bool": lambda x: to_bool(x) is not None, "shift": lambda x: to_shift(x) is not None,
-            "level": lambda x: to_level(x) is not None, "id": lambda x: not isinstance(x, (datetime, date)) and to_id(x) is not None and len(str(x)) <= 40, "text": lambda x: not isinstance(x, (datetime, date)) and to_number(x) is None}[typ]
+            "level": lambda x: to_level(x) is not None, "id": lambda x: not isinstance(x, (datetime, date)) and to_id(x) is not None and len(str(x)) <= 40, "any": lambda x: True, "text": lambda x: not isinstance(x, (datetime, date)) and to_number(x) is None}[typ]
     return sum(map(bool, map(test, v))) / len(v)
 
 
@@ -244,7 +251,7 @@ def is_personal(header: str) -> bool:
 
 def match_columns(kind: str, headers: list[str], columns: list[list], remembered: dict[str, str]) -> list[dict]:
     """One field per column and one column per field; the surest pair wins first."""
-    fields, pairs = KINDS[kind]["fields"], []
+    fields, pairs = (ATTENDANCE if kind == "attendance" else KINDS[kind])["fields"], []
     out = [{"header": h, "field": None, "how": "none", "confidence": 0.0} for h in headers]
     for i, h in enumerate(headers):
         n = norm(h)

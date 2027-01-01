@@ -27,7 +27,7 @@ AGENTS = {
     "Human Approval": "Prepares the decision for a manager and waits. Nothing changes without a yes.",
     "Workforce Execution": "Applies only the approved plan, once, and logs every change.",
     "Independent Verification": "Reads the roster again from the database to check the changes are really there.",
-    "Learning and Feedback": "Compares the prediction with the simulated result and updates planning assumptions."}
+    "Learning and Feedback": "Stores what the plan promises, so it can be checked against the real week later."}
 UID = {"workload_records": "workload_records", "productivity_records": "productivity_records", "shifts": "shift", "tasks": "task", "employees": "employee", "teams": "team"}
 
 
@@ -318,7 +318,7 @@ def forecasting(ctx: Ctx, s: WorkflowState):
     err = sum(t["wape"] * t["total"] for t in tg) / sum(t["total"] for t in tg)
     gap = round(sum(t["gap_shifts"] for t in tg), 1)
     text = f"Next week the affected teams are short by about {gap} staff shifts. In backtests the forecast was off by {100 * err:.1f}% on average."
-    rep = ctx.report(findings, max(.5, 1 - 2 * err), f"Backtest error {100 * err:.1f}%; the surge is recent, so it could fade or grow.", "Explain next week's demand and how sure we are.",
+    rep = ctx.report(findings, max(.5, 1 - 2 * err), f"In tests on past weeks the forecast missed by {100 * err:.1f}%, and a recent change could fade or grow.", "Explain next week's demand and how sure we are.",
                      [], text,
                      ["Demand is assumed to keep its recent level", "Public holidays are not modelled"], {"teams": f["teams"], "scenarios": f["scenarios"], "gap_shifts": gap, "evidence": ev, "error_pct": round(100 * err, 1)})
     return {"forecast": rep}
@@ -372,9 +372,9 @@ def risk(ctx: Ctx, s: WorkflowState):
         enforce[kind] = sorted(set(enforce.get(kind, [])) | set(v["enforce"]))
         res.append({k: v[k] for k in ("plan_id", "kind", "name", "version", "passed", "required_changes", "warnings")} | {"checks_run": len(v["checks"])})
     bad = [r for r in res if not r["passed"]]
-    text = f"{len(res) - len(bad)} of {len(res)} plans passed." + (f" Sent back: {names(r['name'] for r in bad)}." if bad else " No demo rule is broken.")
-    rep = ctx.report([], .95, "Checks cover the configured demo rules only, not labour law.", "Summarise the risk checks for a manager.", [f"{r['name']} " + ("passed every check." if r["passed"] else "was sent back. " + "; ".join(r["required_changes"])) for r in res], text,
-                     ["These are configurable demo rules, not legal advice"], {"results": res})
+    text = f"{len(res) - len(bad)} of {len(res)} plans passed." + (f" Sent back: {names(r['name'] for r in bad)}." if bad else " No rule is broken.")
+    rep = ctx.report([], .95, "Checks cover the rules set in this app only, not labour law.", "Summarise the risk checks for a manager.", [f"{r['name']} " + ("passed every check." if r["passed"] else "was sent back. " + "; ".join(r["required_changes"])) for r in res], text,
+                     ["These are the rules set in this app, not legal advice"], {"results": res})
     retry = bool(bad) and s.plan_round < MAX_PLAN_ROUNDS
     return {"risk": rep, "valid": valid, "enforce": enforce, "_next": "Return failed plans to the optimiser" if retry else "Ask a manager to decide" if any(valid.values()) else "Ask a person to step in"}
 
@@ -383,10 +383,12 @@ def risk(ctx: Ctx, s: WorkflowState):
 @node("Human Approval", None, "Wait for the manager")
 def request_approval(ctx: Ctx, s: WorkflowState):
     plans = [db.one("SELECT id,kind,name,version,metrics,assumptions,score::float score FROM workforce_plans WHERE id=%s", (pid,)) for k, pid in s.plan_ids.items() if s.valid.get(k)]
-    best = max(plans, key=lambda p: (p["score"], p["id"]))
+    # Cost decides, but a plan that leaves work uncovered is not cheap: it must come close to the best coverage.
+    good = [p for p in plans if p["metrics"]["coverage_affected"] >= max(x["metrics"]["coverage_affected"] for x in plans) - 5]
+    best = min(good, key=lambda p: (p["metrics"]["added_cost"], -p["score"], p["id"]))
     base, others = s.optimisation.data["baseline"], [p for p in plans if p is not best]
     m = best["metrics"]
-    reason = (f"{best['name']} has the highest score ({best['score']} out of 100). It raises coverage in the affected teams from {base['coverage_affected']}% to {m['coverage_affected']}% with {m['changes']} changes, "
+    reason = (f"{best['name']} costs the least of the plans that cover the work well: AED {m['added_cost']:,.0f} on top of normal pay, against AED {base['added_cost']:,.0f} if nothing changes. It raises coverage in the affected teams from {base['coverage_affected']}% to {m['coverage_affected']}% with {m['changes']} changes, "
               f"and expected overtime falls from {base['overtime_hours']} to {m['overtime_hours']} hours.")
     say = llm.explain("Explain to a manager why this plan is recommended and what the main trade-off against the other plans is.",
                       [f"{best['name']} needs {m['changes']} changes, against {p['metrics']['changes']} for {p['name']}." for p in others]
@@ -400,7 +402,7 @@ def request_approval(ctx: Ctx, s: WorkflowState):
              "forecast": [{k: t[k] for k in ("team", "total", "total_low", "total_high", "needed_shifts", "rostered_shifts", "coverage", "expected_overtime", "method")} for t in s.forecast.data["teams"] if t["team_id"] in s.target_team_ids],
              "scenarios": s.forecast.data["scenarios"], "baseline": base, "reason": say["text"], "reason_mode": say["mode"], "reason_note": say["note"], "score_weights": tools.opt.WEIGHTS, "confidence": conf,
              "uncertainty": s.forecast.uncertainty, "assumptions": best["assumptions"], "remaining_risks": [w["detail"] for w in warn], "training": s.skills.data["training"],
-             "limitations": ["All data is synthetic" if db.one("SELECT mode FROM demo_state")["mode"] == "demo" else "Uploaded data was not checked against the company's own systems", "Rules are demo settings, not legal advice", "No message is sent to anyone"], "manager_limits": s.limits}
+             "limitations": ["The result is only as good as the uploaded data", "The rules are settings, not legal advice", "No message is sent to anyone"], "manager_limits": s.limits}
     r = ctx.tool("create_approval_request", run_id=s.run_id, recommended_plan_id=best["id"], brief=brief)
     set_status(s.run_id, "WAITING_FOR_APPROVAL")
     return {"request_id": r["request_id"], "approval_round": s.approval_round + 1, "_status": "waiting", "_log": {"summary": say["text"], "narrative_mode": say["mode"], "narrative_note": say["note"], "recommended_plan": best["name"], "request_id": r["request_id"], "confidence": conf, "uncertainty": s.forecast.uncertainty}}
@@ -449,16 +451,14 @@ def verify(ctx: Ctx, s: WorkflowState):
 @node("Learning and Feedback", None, "Finished")
 def learn(ctx: Ctx, s: WorkflowState):
     o = ctx.tool("record_learning_outcome", plan_id=s.approved_plan_id)
-    e = ctx.evidence("simulated_outcome", "workload_records", o["record_ids"], "Workload records written by the simulated week", f"Coverage {o['measured']['coverage_affected']}% measured, {o['predicted']['coverage_affected']}% predicted, {o['no_change']['coverage_affected']}% without the plan",
-                     "same work-queue calculation for all three, using simulated actual demand and absences", {k: o[k] for k in ("predicted", "measured", "no_change", "errors")}, {"team_ids": o["target_team_ids"]}, "medium")
+    e = ctx.evidence("plan_prediction", "plan_assignments", o["record_ids"], "The approved changes", f"Coverage should be {o['predicted']['coverage_affected']}% with the plan and {o['no_change']['coverage_affected']}% without it",
+                     "same calculation for both, using the forecast", {k: o[k] for k in ("predicted", "no_change")}, {"team_ids": o["target_team_ids"]}, "medium")
     uid, n = f"outcome:{s.run_id}", db.one("SELECT max(attempt) n FROM verification_records WHERE plan_id=%s", (s.approved_plan_id,))["n"]
-    graph().write([(uid, "LearningOutcome", {"name": "Measured outcome", "success": o["success"], "run_id": s.run_id}), (f"lesson:{s.run_id}", "LearningOutcome", {"name": "Lessons and updated assumptions", "text": " ".join(o["lessons"]), "changes": len(o["assumption_changes"]), "run_id": s.run_id})],
+    graph().write([(uid, "LearningOutcome", {"name": "Predicted outcome", "run_id": s.run_id}), (f"lesson:{s.run_id}", "LearningOutcome", {"name": "What to check later", "text": " ".join(o["lessons"]), "run_id": s.run_id})],
                   [(f"verification:{s.approved_plan_id}:{n}", "VERIFICATION_CONFIRMS_OUTCOME", uid), (f"evidence:{e}", "RECORD_SUPPORTS_FINDING", uid), (uid, "OUTCOME_INFORMS_LEARNING", f"lesson:{s.run_id}")])
-    if o["material_difference"]:
-        ctx.tool("create_workforce_alert", run_id=s.run_id, team_id=o["target_team_ids"][0], kind="prediction_missed", severity="medium", message="The result differs materially from the prediction. Start a new investigation.", evidence_ids=[e])
     db.q("UPDATE workforce_alerts SET status='resolved' WHERE run_id=%s AND kind='staffing_shortage'", (s.run_id,))
-    rep = ctx.report([Finding(statement=x, evidence_ids=[e]) for x in o["lessons"]], .8 if not o["material_difference"] else .5, "One simulated week is a single sample.", "Summarise what was learned, comparing prediction, result and doing nothing.",
-                     [], " ".join(o["lessons"]), ["The outcome is simulated, not observed in a real workplace"], o)
+    rep = ctx.report([Finding(statement=x, evidence_ids=[e]) for x in o["lessons"]], .8, "The real week has not happened yet.", "Say what the plan promises and that it will be checked against the real week after the next upload.",
+                     [], " ".join(o["lessons"]), ["Nothing here is a measured result"], o)
     set_status(s.run_id, "COMPLETED")
     return {"learning": rep}
 

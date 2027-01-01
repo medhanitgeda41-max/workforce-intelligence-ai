@@ -60,8 +60,8 @@ def test_full_crisis_scenario(crisis, runner):
     assert all(live[r["employee_id"], r["work_date"]] == r["to_shift_id"] for r in rows if r["action"] != "assign_task")
     assert db.one("SELECT passed FROM verification_records WHERE run_id=%s", (rid,))["passed"]
     out = db.one("SELECT * FROM learning_outcomes WHERE run_id=%s", (rid,))
-    assert out["measured"]["coverage_affected"] > out["no_change"]["coverage_affected"] and out["lessons"]
-    assert out["measured"]["demand_hours"] != out["predicted"]["demand_hours"]                 # outcome is not a copy of the forecast
+    assert out["predicted"]["coverage_affected"] > out["no_change"]["coverage_affected"] and out["measured"] is None      # no result is invented
+    assert any("not known yet" in x for x in out["lessons"])
     assert steps(rid)[0] == "MONITORING" and steps(rid)[-3:] == ["EXECUTING", "VERIFYING", "COMPLETED"]
     assert {r["agent"] for r in db.q("SELECT agent FROM agent_runs WHERE run_id=%s", (rid,))} == set(agents.AGENTS)
 

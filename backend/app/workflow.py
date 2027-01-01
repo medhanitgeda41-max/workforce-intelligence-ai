@@ -9,7 +9,7 @@ from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, RetryPolicy
 
-from . import agents as A, db, llm, tools
+from . import agents as A, context, db, llm, tools
 from .schemas import Conflict, WorkflowState
 
 log = logging.getLogger("wfi.workflow")
@@ -71,8 +71,10 @@ class Runner:
             busy = c.execute("SELECT id,status FROM workflow_runs WHERE status<>ALL(%s) LIMIT 1", (list(TERMINAL),)).fetchone()
             if busy:
                 raise Conflict(f"{busy['id']} is {'waiting for a decision' if busy['status'] == 'WAITING_FOR_APPROVAL' else 'still running'}. Finish it first.")
-            if not c.execute("SELECT 1 FROM demo_state").fetchone():
-                raise Conflict("The demo dataset is empty. Reset the demo first.")
+            try:
+                context.anchor(c, True)
+            except context.NoData as e:
+                raise Conflict(str(e)) from None
             rid = f"RUN-{uuid.uuid4().hex[:8].upper()}"
             c.execute("INSERT INTO workflow_runs(id,status,trigger,created_by,fault_drill,reasoning_mode) VALUES (%s,'MONITORING','Started from the dashboard',%s,%s,%s)", (rid, actor, fault_drill, llm.mode()))
             c.execute("INSERT INTO run_transitions(run_id,status) VALUES (%s,'MONITORING')", (rid,))

@@ -8,7 +8,8 @@ import pytest
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
 
-from app import attendance as T, db, imports, llm, main, seed
+from app import attendance as T, db, imports, llm, main
+from . import synthetic
 from .conftest import decide, status
 
 CAL = date(2027, 1, 1)
@@ -105,7 +106,7 @@ def test_only_real_images_are_sent(calm):
 
 def test_agents_use_the_sheet_and_still_finish(photo, runner):
     T.save(sheet(photo()), "t")
-    seed.inject_crisis("t")
+    synthetic.inject_crisis("t")
     rid = runner.start("t", background=False)
     assert status(rid) == "WAITING_FOR_APPROVAL"
     e = db.one("SELECT * FROM evidence_records WHERE run_id=%s AND data_type='attendance'", (rid,))
@@ -126,7 +127,7 @@ def test_api_and_full_demo_access(photo, runner, monkeypatch):
     assert "name" in c.get("/attendance", headers=u).json()["sheets"][0]["people"][0]
     assert "name" not in c.get("/attendance", headers=v).json()["sheets"][0]["people"][0]
     assert c.put("/settings/rules/max_ot_day", json={"value": 2}, headers=u).status_code == 200      # the demo user may do everything
-    assert c.post("/demo/reset", json={}, headers=u).status_code == 200 and c.get("/attendance", headers=u).json()["sheets"] == []
+    assert c.post("/company/clear", json={}, headers=u).status_code == 200 and c.get("/attendance", headers=u).json()["sheets"] == []
 
 
 def test_several_csv_files_are_one_company(calm):

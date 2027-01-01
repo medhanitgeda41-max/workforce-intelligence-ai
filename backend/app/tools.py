@@ -12,10 +12,10 @@ from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from . import context, db, world
+from . import context, db
 from .engine import optimizer as opt
 from .engine.forecast import forecast
-from .engine.metrics import balance_index, skill_match
+from .engine.metrics import balance_index, skill_match  # noqa: F401  agents use skill_match through this module
 from .engine.validation import validate
 from .graph_store import graph
 
@@ -417,8 +417,9 @@ def generate_workforce_plans(a: PlansIn):
 def _assumptions(c, limits: Limits) -> list[str]:
     A = c["assume"]
     out = [f"{A['productive_share']:.0%} of a paid hour is productive work", f"A qualified person covering another team delivers {A['cross_team_effectiveness']:.0%} of usual output",
-           f"The existing backlog is cleared over {A['backlog_clear_days']:.0f} days", f"Overtime and extra shifts cost {c['rules']['overtime_multiplier']:.2f} times the hourly rate (demo figure)",
+           f"The existing backlog is cleared over {A['backlog_clear_days']:.0f} days", f"Overtime and extra shifts cost {c['rules']['overtime_multiplier']:.2f} times the hourly rate",
            "Demand follows the forecast; no new absences"]
+    out += [f"{c['teams'][t]['name']}: {min(context.MOST_SPARE, v['rate']):.0%} spare cover, because that share was absent in the saved attendance" for t, v in c["absence"].items() if v["rate"] >= .01]
     if limits.max_changes is not None:
         out.append(f"Manager limit: at most {limits.max_changes} changes")
     if limits.max_extra_cost is not None:
@@ -595,66 +596,24 @@ def verify_workforce_changes(a: PlanIn):
 # ---------------------------------------------------------------- learning
 @tool("record_learning_outcome", PlanIn)
 def record_learning_outcome(a: PlanIn):
-    """Runs the simulated week, compares it with the prediction and with 'no change', and stores both."""
+    """Stores what the plan promises. The real result is never made up: it arrives with the next upload."""
     p = db.one("SELECT * FROM workforce_plans WHERE id=%s", (a.plan_id,))
     v = db.one("SELECT passed FROM verification_records WHERE plan_id=%s ORDER BY attempt DESC LIMIT 1", (a.plan_id,))
     if not v or not v["passed"]:
         raise ToolError("An unverified plan cannot be learned from")
-    run, anc = p["run_id"], context.anchor()
-    c, acts = context.load(run), as_actions(plan_rows(a.plan_id), context.anchor())
+    run, rows = p["run_id"], plan_rows(a.plan_id)
+    c, acts = context.load(run), as_actions(rows, context.anchor())
     targets = sorted({c["slots"][x["to_shift_id"]]["team"] for x in acts if x["to_shift_id"]})
-    st = db.one("SELECT crisis_injected, mode FROM demo_state")
-    days = [anc + timedelta(days=i) for i in range(7)]
-    if st["mode"] == "uploaded":
-        last = context.load()["demand"]                      # last week's real demand, not the forecast
-        actual = {t: world.continued_demand(d, t, run) for t, d in last.items()}
-    else:
-        actual = {t[0]: world.actual_demand(t, days, st["crisis_injected"], run) for t in world.TEAMS}
-    missed = [m for m in world.actual_absences(list(c["emps"]), run) if m[1] in c["emps"][m[0]]["days"]]
-    fc = {t: list(d) for t, d in c["demand"].items()}
-    old = context.undo(c, acts)
-    cc = context.set_need({**c, "slots": {i: dict(s) for i, s in c["slots"].items()}}, actual)
-    oc = context.set_need({**old, "slots": {i: dict(s) for i, s in old["slots"].items()}}, actual)
-    daily: dict = {}
-    meas, none = opt.evaluate(cc, [], targets, missed=missed, daily=daily), opt.evaluate(oc, [], targets, missed=missed)
-    err = {t: sum(abs(x - y) for x, y in zip(fc[t], actual[t])) for t in fc}
-    tot = {t: sum(actual[t]) for t in fc}
-    wape = 100 * sum(err[t] for t in targets) / sum(tot[t] for t in targets)
-    keys = ("coverage_affected", "overtime_hours", "end_backlog", "balance_index", "overtime_cost")
-    pred = {k: p["metrics"][k] for k in keys} | {"demand_hours": round(sum(sum(fc[t]) for t in targets), 1)}
-    measured = {k: meas[k] for k in keys} | {"demand_hours": round(sum(tot[t] for t in targets), 1)}
-    nochange = {k: none[k] for k in keys}
-    ot_miss = abs(pred["overtime_hours"] - measured["overtime_hours"])
-    material = wape > 20 or abs(pred["coverage_affected"] - measured["coverage_affected"]) > 10 or ot_miss > max(40, .4 * pred["overtime_hours"])
-    success = measured["coverage_affected"] > nochange["coverage_affected"] and measured["overtime_hours"] + measured["end_backlog"] < nochange["overtime_hours"] + nochange["end_backlog"]
-    changes = []
+    keys = ("coverage_affected", "overtime_hours", "end_backlog", "added_cost")
+    none = opt.evaluate(context.undo(c, acts), [], targets)
+    pred, nochange = {k: p["metrics"][k] for k in keys}, {k: none[k] for k in keys}
+    past = db.one("SELECT count(DISTINCT week_start) weeks, round(avg(error_pct),1)::float error FROM forecast_checks")
+    lessons = [f"With the plan, coverage should be {pred['coverage_affected']}%, against {nochange['coverage_affected']}% without it.",
+               "The real result is not known yet. Upload the new daily work after that week and the forecast is checked against what really happened."]
+    if past["weeks"]:
+        lessons.append(f"Earlier forecasts were checked against {past['weeks']} real week{'s' if past['weeks'] != 1 else ''}: the daily error was {past['error']}% on average.")
     with db.tx() as conn:
         if conn.execute("SELECT 1 FROM learning_outcomes WHERE run_id=%s", (run,)).fetchone():
             raise ToolError("The outcome of this run is already recorded")
-        A = context.assumptions(conn)
-        for dep in dict.fromkeys(c["teams"][t]["dept_code"] for t in targets):
-            ts = [t for t in fc if c["teams"][t]["dept_code"] == dep]
-            ratio = sum(tot[t] for t in ts) / max(1e-9, sum(sum(fc[t]) for t in ts))
-            cur = A[f"demand_bias:{dep}"]
-            new = round(max(.8, min(1.25, cur * (1 + .5 * (ratio - 1)))), 3)
-            if abs(new - cur) >= .005:
-                conn.execute("UPDATE planning_assumptions SET value=%s,version=version+1,updated_by=%s,updated_at=now() WHERE key=%s", (new, run, f"demand_bias:{dep}"))
-                changes.append({"key": f"demand_bias:{dep}", "department": next(x["dept"] for x in c["teams"].values() if x["dept_code"] == dep), "from": cur, "to": new, "why": f"Measured demand was {100 * ratio:.0f}% of the forecast; half of the difference is carried forward"})
-                db.audit("Learning and Feedback", "assumption.updated", f"demand_bias:{dep}", {"from": cur, "to": new, "run": run}, conn)
-        lessons = [f"The demand forecast for the affected teams was off by {wape:.1f}% on average.",
-                   f"Coverage in the affected teams was {measured['coverage_affected']}% against {pred['coverage_affected']}% predicted, and {nochange['coverage_affected']}% if nothing had changed.",
-                   f"Overtime was {measured['overtime_hours']} hours, against {pred['overtime_hours']} hours predicted, and {nochange['overtime_hours']} hours if nothing had changed."]
-        lessons.append("The intervention worked in the simulation." if success else "The intervention did not clearly beat doing nothing in the simulation.")
-        ids = []
-        for t in fc:
-            for day, x in zip(days, daily[t]):
-                r = conn.execute("INSERT INTO workload_records(team_id,work_date,demand_hours,capacity_hours,completed_hours,backlog_hours,overtime_hours,source,run_id) VALUES (%s,%s,%s,%s,%s,%s,%s,'simulated_outcome',%s) RETURNING id",
-                                 (t, day, *(round(x[k], 2) for k in ("demand", "capacity", "completed", "backlog", "overtime")), run)).fetchone()
-                if t in targets:
-                    ids.append(r["id"])
-        e = {"demand_wape_pct": round(wape, 1), "coverage_points": round(measured["coverage_affected"] - pred["coverage_affected"], 1), "overtime_hours": round(measured["overtime_hours"] - pred["overtime_hours"], 1),
-             "end_backlog": round(measured["end_backlog"] - pred["end_backlog"], 1), "unexpected_absences": len(missed)}
-        conn.execute("INSERT INTO learning_outcomes(run_id,plan_id,predicted,measured,no_change,errors,success,material_difference,lessons,assumption_changes) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-                     (run, a.plan_id, db.J(pred), db.J(measured), db.J(nochange), db.J(e), success, material, db.J(lessons), db.J(changes)))
-    return {"predicted": pred, "measured": measured, "no_change": nochange, "errors": e, "success": success, "material_difference": material, "lessons": lessons,
-            "assumption_changes": changes, "record_ids": ids, "target_team_ids": targets}, "Simulated week measured and compared with the prediction", len(ids)
+        conn.execute("INSERT INTO learning_outcomes(run_id,plan_id,predicted,no_change,lessons,assumption_changes) VALUES (%s,%s,%s,%s,%s,'[]')", (run, a.plan_id, db.J(pred), db.J(nochange), db.J(lessons)))
+    return {"predicted": pred, "no_change": nochange, "past_checks": past, "lessons": lessons, "record_ids": [r["id"] for r in rows], "target_team_ids": targets}, "Prediction stored; waiting for real figures", len(rows)

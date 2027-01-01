@@ -56,6 +56,8 @@ export function save(blob: Blob, name: string) {
 let waiting: File | null = null;
 export const handOver = (f: File) => { waiting = f; };
 export const pickUp = () => { const f = waiting; waiting = null; return f; };
+export const hasWaiting = () => waiting !== null;
+export const toBase64 = (f: File) => new Promise<string>((ok, no) => { const r = new FileReader(); r.onload = () => ok(String(r.result).split(",")[1]); r.onerror = () => no(new Error("The file could not be read. Try again.")); r.readAsDataURL(f); });
 export const isPhoto = (f: File) => f.type.startsWith("image/") || /\.(jpe?g|png|webp|heic|heif)$/i.test(f.name);
 
 /** Load data, optionally again every `poll` ms. Keeps the old data on screen while reloading. */

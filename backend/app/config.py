@@ -44,8 +44,6 @@ class Settings(BaseSettings):
     admin_access_code: str = ""               # empty = admin sign-in disabled
     cors_origins: str = "http://localhost:3000"
 
-    simulated_week_seconds: float = 0         # optional pause so the audience can follow
-
     @field_validator("database_url")
     @classmethod
     def _clean_url(cls, v: str) -> str:

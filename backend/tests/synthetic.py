@@ -1,16 +1,13 @@
-"""Synthetic dataset: seed, safe reset, and the Workforce Imbalance Crisis injection.
-
-Usage:  python -m app.seed            migrate + reset to the calm starting state
-        python -m app.seed --if-empty migrate, and seed only when the database is empty
-"""
+"""A synthetic company for the automatic tests only. The app itself never imports this file."""
 import logging
-import sys
 from datetime import date, timedelta
 
 import numpy as np
 
-from . import db, world as W
-from .engine.metrics import simulate_days
+from app import db
+from app.dataset import ASSUMPTIONS, COLS, RULES, TABLES, Busy, _copy, lock_free
+from app.engine.metrics import simulate_days
+from . import world as W
 
 log = logging.getLogger("wfi.seed")
 FIRST = ("Adam Aisha Amal Arjun Bilal Carla Dana Daniel Elena Farah Faris George Hana Hassan Ines Ivan Jamal Joana "
@@ -18,39 +15,9 @@ FIRST = ("Adam Aisha Amal Arjun Bilal Carla Dana Daniel Elena Farah Faris George
          "Samir Sara Tariq Tina Uma Vera Victor Yara Yusuf Zain Zoe").split()
 LAST = ("Almeida Bakri Costa Dalvi Esposito Fakhry Grant Haddad Iyer Jaber Khoury Lim Mendes Nasser Okoro Perera "
         "Qureshi Rahman Santos Tanaka Usman Varga Walsh Xavier Younis Zaman").split()
-RULES = [  # key, label, value, unit, min, max
-    ("max_week_hours", "Most scheduled hours per person per week", 48, "hours", 40, 60),
-    ("max_ot_day", "Most overtime per person per day", 2, "hours", 0, 4),
-    ("min_rest_hours", "Least rest between shifts", 11, "hours", 8, 16),
-    ("max_consecutive_days", "Most working days in a row", 6, "days", 4, 7),
-    ("max_changes_per_person", "Most schedule changes per person per week", 3, "changes", 1, 5),
-    ("min_shift_staff", "Least people on any staffed shift", 1, "people", 1, 5),
-    ("coverage_alert_pct", "Investigate when projected coverage falls below", 85, "%", 50, 100),
-    ("high_load_hours", "Flag a person's average weekly hours above", 44, "hours", 40, 60),
-    ("max_change_share", "Largest share of all changes one person may carry", 15, "%", 5, 50),
-    ("overtime_multiplier", "Overtime pay multiplier (demo figure)", 1.25, "x", 1, 2.5)]
-ASSUMPTIONS = [
-    ("productive_share", "Productive share of a paid hour", W.P),
-    ("cross_team_effectiveness", "Output of a qualified person covering another team", .85),
-    ("backlog_clear_days", "Days allowed to clear the existing backlog", 10),
-    *[(f"demand_bias:{d[1]}", f"Forecast correction for {d[2]}", 1.0) for d in W.DEPARTMENTS]]
 TITLES = {1: "Customer enquiry", 2: "Service ticket", 3: "Dispatch request", 4: "Vehicle booking", 5: "Repair order",
           6: "Site visit", 7: "Document batch", 8: "Office request", 9: "Field job", 10: "System ticket",
           11: "Invoice batch", 12: "Purchase file"}
-TABLES = """attendance_records attendance_sheets learning_outcomes verification_records execution_records approval_decisions approval_requests
- risk_assessments plan_assignments workforce_plans demand_forecasts workforce_alerts evidence_records tool_calls
- agent_runs run_transitions workflow_runs absence_records overtime_records productivity_records workload_records
- task_requirements tasks staffing_requirements shift_assignments availability shifts team_requirements
- employee_skills employees skills projects teams departments operating_rules planning_assumptions demo_state
- graph_edges graph_nodes""".split()
-
-
-def _copy(conn, table, cols, rows):
-    with conn.cursor().copy(f"COPY {table} ({','.join(cols)}) FROM STDIN") as c:
-        for r in rows:
-            c.write_row([x.item() if hasattr(x, "item") else x for x in r])
-
-
 def current_anchor() -> date:
     t = date.today()
     return t + timedelta(days=(7 - t.weekday()) % 7)      # this coming Monday
@@ -160,32 +127,6 @@ def build(anchor: date, seed: int = 42) -> dict:
     return out
 
 
-COLS = {
-    "employees": "id code display_name team_id job_role hourly_rate contract_hours experience_years open_to_extra active",
-    "employee_skills": "employee_id skill_id level certified", "availability": "employee_id weekday available",
-    "shifts": "id team_id work_date shift_type start_hour hours demand_share",
-    "shift_assignments": "employee_id work_date shift_id source is_extra",
-    "staffing_requirements": "shift_id required_staff basis run_id",
-    "tasks": "id code title team_id project_id priority difficulty est_hours status assignee_id created_on due_on completed_on source",
-    "task_requirements": "task_id skill_id min_level certification_required",
-    "workload_records": "team_id work_date demand_hours capacity_hours completed_hours backlog_hours overtime_hours source run_id",
-    "productivity_records": "team_id week_start tasks_done hours_worked avg_difficulty on_time_pct rework_pct",
-    "overtime_records": "employee_id work_date hours source", "absence_records": "employee_id start_date end_date kind source"}
-
-
-class Busy(RuntimeError):
-    pass
-
-
-def lock_free(conn):
-    """Refuse to change the dataset while agents are working on it."""
-    conn.execute("SELECT pg_advisory_xact_lock(724002)")
-    r = conn.execute("SELECT id FROM workflow_runs WHERE status NOT IN "
-                     "('COMPLETED','REJECTED','FAILED','REQUIRES_INTERVENTION','WAITING_FOR_APPROVAL') LIMIT 1").fetchone()
-    if r:
-        raise Busy(f"{r['id']} is still working. Wait for it to pause or finish, then try again.")
-
-
 def reset(actor: str = "system", anchor: date | None = None) -> dict:
     """Return the demo to its calm starting state in one transaction. Audit logs are kept."""
     anchor = anchor or current_anchor()
@@ -205,10 +146,10 @@ def reset(actor: str = "system", anchor: date | None = None) -> dict:
         for t in COLS:
             _copy(conn, t, COLS[t].split(), data[t])
         _copy(conn, "operating_rules", ["key", "label", "value", "unit", "min_value", "max_value"], RULES)
-        _copy(conn, "planning_assumptions", ["key", "label", "value"], ASSUMPTIONS)
-        conn.execute("INSERT INTO demo_state(id,anchor_date) VALUES (1,%s)", (anchor,))
+        _copy(conn, "planning_assumptions", ["key", "label", "value"], ASSUMPTIONS + [(f"demand_bias:{d[1]}", f"Forecast correction for {d[2]}", 1.0) for d in W.DEPARTMENTS])
+        conn.execute("INSERT INTO demo_state(id,anchor_date,mode,org_name) VALUES (1,%s,'uploaded',%s)", (anchor, W.ORG))
         db.audit(actor, "demo.reset", detail={"anchor": anchor}, conn=conn)
-    from .graph_store import graph
+    from app.graph_store import graph
     graph().rebuild_base()
     return {k: len(v) for k, v in data.items() if not k.startswith("_")}
 
@@ -220,8 +161,6 @@ def inject_crisis(actor: str = "system") -> dict:
         st = conn.execute("SELECT * FROM demo_state WHERE id=1 FOR UPDATE").fetchone()
         if st["crisis_injected"]:
             raise Busy("The crisis is already active. Reset the demo to start again.")
-        if st["mode"] != "demo":
-            raise Busy("The crisis belongs to the built-in demo. Reset the demo to use it.")
         anchor, rng, rate_rows = st["anchor_date"], np.random.default_rng(7), 0
         for t in W.TEAMS:
             if t[0] not in W.SURGE:
@@ -275,15 +214,6 @@ def inject_crisis(actor: str = "system") -> dict:
             conn.execute("INSERT INTO task_requirements VALUES (%s,%s,%s,%s)", (i, 3 if special else (1 if team == 1 else 2), 3 if special else 2, special))
         conn.execute("UPDATE demo_state SET crisis_injected=true WHERE id=1")
         db.audit(actor, "demo.crisis_injected", detail={"overtime_rows": rate_rows, "absences": len(away), "tasks": 60}, conn=conn)
-    from .graph_store import graph
+    from app.graph_store import graph
     graph().rebuild_base()
     return {"absences": len(away), "new_tasks": 60, "days_changed": W.SURGE_DAYS}
-
-
-if __name__ == "__main__":
-    logging.basicConfig(level="INFO")
-    db.migrate()
-    if "--if-empty" in sys.argv and db.one("SELECT 1 FROM demo_state"):
-        print("Database already seeded; nothing changed.")
-    else:
-        print(reset())

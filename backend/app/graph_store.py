@@ -189,7 +189,7 @@ class GraphStore:
         self._push()
 
     def _clear_remote(self):
-        """Remove only this demo project's nodes from Neo4j, then mark the outbox for a full resend."""
+        """Remove only this project's nodes from Neo4j, then mark the outbox for a full resend."""
         if not self.backend:
             return
         try:

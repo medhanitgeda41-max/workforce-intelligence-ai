@@ -3,6 +3,8 @@ from __future__ import annotations
 import math
 
 SHIFT_HOURS = 8
+PRODUCTIVE_SHARE = 0.8125                          # productive share of a paid hour
+START_HOUR = {"Morning": 7, "Afternoon": 14, "Night": 22}
 
 
 def gini(values: list[float]) -> float:
@@ -49,7 +51,7 @@ def simulate_days(demand: list[float], staff: list[float], heads: list[int], sta
 
     Work first uses rostered hours, then overtime up to the caps; whatever is left
     is tomorrow's backlog. The same function produces predictions (forecast demand)
-    and measurements (simulated actual demand), so the two are comparable.
+    and measurements (actual demand), so the two are comparable.
     """
     backlog, ot_left = start_backlog, ot_week_cap
     days = []

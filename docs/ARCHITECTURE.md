@@ -32,7 +32,7 @@ Skills and Productivity run in parallel. State is a Pydantic model (`schemas.py`
 
 ## Decisions worth knowing
 
-**Figures never come from the language model.** Metrics, forecasts, plans and costs are Python. The model writes explanations and may choose extra checks from a fixed list. If its text contains a number that is not in the supplied facts, the text is dropped and rule-based wording is used. The Agent Activity page shows which was used.
+**Figures never come from the language model.** Metrics, forecasts, plans and costs are Python. The model writes explanations and may choose extra checks from a fixed list. If its text contains a number that is not in the supplied facts, the text is dropped and rule-based wording is used. The stored agent output shows which was used.
 
 **The optimiser and the validator are separate.** The optimiser is a mixed-integer programme (HiGHS). Its first solve uses the core rules. The Risk agent checks the result with its own code and returns the rule families that were broken, such as rest time; the next solve includes them. So the rejected first versions are real, not staged.
 
@@ -40,9 +40,9 @@ Skills and Productivity run in parallel. State is a Pydantic model (`schemas.py`
 
 **Verification does not trust execution.** It reads the roster in a new read-only transaction and never looks at the execution log. The fault drill proves it: one write is dropped but logged as done.
 
-**The outcome can disagree with the forecast.** `world.py` holds the hidden demand process for the simulated week. Agents cannot import it as a tool; only the learning tool runs it. Three cases use the same work-queue calculation: predicted, simulated result, and no change.
+**Results are never invented.** The Learning agent stores what the plan promises. The real result arrives with a later upload, when `forecasts.compare` checks the old forecast against the real week.
 
-**Learning is limited and visible.** It can only move a department's forecast correction, by half of the measured error, between 0.8 and 1.25. Each change has a version and an audit entry.
+**Cost decides.** Of the plans that pass every rule and come within 5 points of the best coverage, the one with the lowest added cost is recommended.
 
 **The graph cannot lose data.** Writes go to an outbox in PostgreSQL first, then to Neo4j with `MERGE`. Every query is limited to one `project_id`. Employee nodes hold codes only: no names, no pay.
 
@@ -55,6 +55,8 @@ Skills and Productivity run in parallel. State is a Pydantic model (`schemas.py`
 | Overtime | work left after rostered hours, limited to 2 h per person per day and 48 h per week |
 | Workload balance | 100 × (1 − Gini coefficient of team capacity use) |
 | Forecast | best of three methods by average error over four backtests; range from past errors |
+| Usual absence | absent ÷ expected in the last 28 days of saved attendance, from 20 marks on; staff needed is divided by (1 − that share), at most 25% |
+| Forecast proof | sum of daily misses ÷ real work, on the newest week, which the forecast did not see |
 | Plan score | coverage 40, overtime 20, cost 20, wellbeing 20, each against doing nothing |
 
 ## Data model
@@ -66,7 +68,7 @@ Skills and Productivity run in parallel. State is a Pydantic model (`schemas.py`
 | | Look | Run agents, approve, reset | Change rules |
 |---|---|---|---|
 | Viewer (codes only, no names) | yes | no | no |
-| Manager | yes | yes | no |
+| Manager | yes | yes | yes |
 | Administrator (access code) | yes | yes | yes |
 
 ## What the language model may write
@@ -88,9 +90,15 @@ and false comparisons between real ones. It cannot catch every badly worded sent
 A match also needs contents of the right type, so a "Date" column full of team names is refused. Team, department and skill
 spellings are joined ("front-desk", "Frnt Desk"), but numbered or lettered names ("Team 1", "Team 2") stay apart.
 
-Personal columns (names, phone, passport and similar) are never stored and company staff numbers become new codes. The demo is one shared
-workspace, so it is not suitable for confidential data: a production version needs separate tenants and company sign-in.
-For an uploaded company the "what happened" week continues last week's demand with random noise. It is labelled as simulated.
+Personal columns (phone, passport and similar) are never stored. Names are stored only when the uploader chooses it; otherwise people are shown by staff number.
+
+## Files one at a time
+
+`company_parts` keeps the recognised columns of each kind of file as plain rows. An upload is merged with them (new days are added, a repeated day is replaced), and the whole company is rebuilt from the result in one transaction. Rules, attendance and forecast checks survive. With only a staff list the app is in the `setup` stage: attendance works, forecasting waits.
+
+## The chatbot
+
+`chat.py` looks up facts with SQL and the forecast code, as finished sentences, and gives only those to the model. Each number in the answer must appear in a fact about the team or person named in that sentence, otherwise the plain facts are shown. It cannot change anything.
 
 ## Attendance photos
 

@@ -1,20 +1,20 @@
-"""Loads one company's Excel file in place of the demo organisation.
+"""Loads one company's own Excel or CSV files.
 
-The file is read in memory and never kept. Names, contact details and other personal columns
-are left out, and the company's staff numbers are replaced by new codes (EMP-001 ...), because
-this deployment is a shared public demo.
+The file is read in memory and never kept. Contact details and other personal columns are left out.
+Names are stored only when the uploader asks for it; staff numbers identify people otherwise.
+A company can add its files one at a time: first who works where, then shifts and daily work.
 """
 from __future__ import annotations
 import csv
 import io
 import zipfile
 from collections import Counter, defaultdict
-from datetime import date, timedelta
+from datetime import date, time, timedelta
 
 import numpy as np
 
-from . import aliases as A, db, llm, seed
-from .world import P, START_HOUR
+from . import aliases as A, dataset, db, forecasts, llm
+from .engine.metrics import PRODUCTIVE_SHARE as P, START_HOUR
 
 MAX_BYTES, MAX_UNPACKED, MAX_ROWS, MAX_PEOPLE, MAX_TEAMS, MIN_DAYS, MAX_DAYS = 4_000_000, 60_000_000, 40_000, 400, 40, 35, 365
 DEFAULT_RATE = 50.0
@@ -148,7 +148,7 @@ def recognise(sheets: list[dict], fixed: dict | None = None, use_ai=True) -> lis
 # ---------------------------------------------------------------- checking and converting
 class Problems:
     def __init__(self):
-        self.errors, self._warn = [], Counter()
+        self.errors, self.missing, self._warn = [], [], Counter()
 
     def error(self, text):
         if text not in self.errors:
@@ -162,6 +162,18 @@ class Problems:
         return [f"{t} ({n} rows)" if n > 1 else t for t, n in self._warn.items()]
 
 
+NAME_COLUMNS = ("name", "full name", "employee name", "staff name", "الاسم", "اسم الموظف")
+
+
+def person_names(p: dict | None, by_name: dict) -> dict[int, str]:
+    """Row number -> name as written. Used only when the uploader asks to keep names."""
+    if not p:
+        return {}
+    at = {A.norm(c["header"]): j for j, c in enumerate(p["columns"]) if c["how"] == "personal"}
+    cols = next(([at[A.norm(n)]] for n in NAME_COLUMNS if A.norm(n) in at), None) or [at[n] for n in ("first name", "last name", "surname", "family name") if n in at][:2]
+    return {no: " ".join(str(r[j]).strip() for j in cols if not A.blank(r[j]))[:60] for no, r in by_name[p["name"]]["rows"]} if cols else {}
+
+
 def convert(sheets: list[dict], plan: list[dict]) -> tuple[dict, Problems, dict]:
     """Turns the recognised file into clean records. Nothing is guessed silently: every gap is reported."""
     bad, by_name = Problems(), {s["name"]: s for s in sheets}
@@ -173,7 +185,7 @@ def convert(sheets: list[dict], plan: list[dict]) -> tuple[dict, Problems, dict]
             use[p["kind"]] = p
     for k, v in A.KINDS.items():
         if v["required"] and k not in use:
-            bad.error(f"No sheet for '{v['label']}' was recognised. Choose which sheet holds it.")
+            bad.missing.append(k)
     for p in use.values():
         for m in p["missing"]:
             bad.error(f"Sheet '{p['name']}' needs a column for '{m}'.")
@@ -190,6 +202,7 @@ def convert(sheets: list[dict], plan: list[dict]) -> tuple[dict, Problems, dict]
 
     teams, depts, skills = A.Names(), A.Names(), A.Names()
     people, team_dept = {}, {}
+    called = person_names(use.get("employees"), by_name)
     for no, r in table("employees") or ():
         i = A.to_id(r["employee_id"])
         t = teams.find(r["team"], True)
@@ -202,11 +215,11 @@ def convert(sheets: list[dict], plan: list[dict]) -> tuple[dict, Problems, dict]
         d = depts.find(r.get("department"), True) or t
         team_dept.setdefault(t, Counter())[d] += 1
         rate = A.to_number(r.get("hourly_rate"))
-        people[i] = {"team": t, "role": str(r.get("role") or "Team member").strip()[:60], "rate": rate if rate and 0 < rate < 5000 else None, "extra": A.to_bool(r.get("open_to_extra")) or False, "skills": {}}
+        people[i] = {"team": t, "role": str(r.get("role") or "Team member").strip()[:60], "rate": rate if rate and 0 < rate < 5000 else None, "extra": A.to_bool(r.get("open_to_extra")) or False, "skills": {}, "name": called.get(no)}
     if people and not 5 <= len(people) <= MAX_PEOPLE:
-        bad.error(f"The demo server handles 5 to {MAX_PEOPLE} employees; this file has {len(people)}.")
-    if len(team_dept) == 1 or len(team_dept) > MAX_TEAMS:
-        bad.error(f"The planner needs 2 to {MAX_TEAMS} teams; this file has {len(team_dept)}.")
+        bad.error(f"This server handles 5 to {MAX_PEOPLE} employees; this file has {len(people)}.")
+    if len(team_dept) > MAX_TEAMS:
+        bad.error(f"This server handles up to {MAX_TEAMS} teams; this file has {len(team_dept)}.")
     no_rate = sum(p["rate"] is None for p in people.values())
     if no_rate:
         bad.warn(f"{no_rate} people have no hourly pay. {'The average of the others' if no_rate < len(people) else f'A placeholder of {DEFAULT_RATE:.0f} AED'} is used, so costs are rough")
@@ -289,7 +302,16 @@ def convert(sheets: list[dict], plan: list[dict]) -> tuple[dict, Problems, dict]
     if anchor and roster:
         week = [k for k in roster if anchor <= k[1] < anchor + timedelta(days=7)]
         if not week:
-            bad.error(f"Daily work ends on {last:%d %b %Y}, so the planning week starts on {anchor:%d %b %Y}, but no shifts are listed for that week.")
+            # No roster for next week yet: start from last week's pattern and let the planner improve it.
+            for (i, day), s in list(roster.items()):
+                new = day + timedelta(days=7)
+                if anchor - timedelta(days=7) <= day < anchor and not any(a == i and x <= new <= y for a, x, y in away):
+                    roster[i, new] = s
+            week = [k for k in roster if anchor <= k[1] < anchor + timedelta(days=7)]
+            if week:
+                bad.warn("No shifts are listed for next week, so last week's shifts were repeated as the starting point")
+        if not week:
+            bad.error(f"Daily work ends on {last:%d %b %Y}, so the week to plan starts on {anchor:%d %b %Y}. Add shifts for that week or for the week before it.")
         else:
             missing = [t for t in team_dept if not any(people[i]["team"] == t for i, _ in week)]
             if missing:
@@ -312,7 +334,7 @@ def convert(sheets: list[dict], plan: list[dict]) -> tuple[dict, Problems, dict]
             o = A.to_id(r.get("employee_id"))
             todo.append({"team": t, "title": str(r["title"]).strip()[:100], "hours": h if h and 0 < h < 1000 else 3.0, "due": r.get("due"), "priority": A.pick(r.get("priority"), A.PRIORITY) or "Medium", "skill": need, "certified": bool(c and need), "owner": o if o in people else None})
     if len(todo) > 5000:
-        bad.error("The demo server handles up to 5,000 open tasks.")
+        bad.error("This server handles up to 5,000 open tasks.")
     budget = {}
     for no, r in table("budgets") or ():
         d, n = depts.find(r["department"], False), A.to_number(r["weekly_budget"])
@@ -323,35 +345,129 @@ def convert(sheets: list[dict], plan: list[dict]) -> tuple[dict, Problems, dict]
     return data, bad, same
 
 
-def preview(raw: bytes | list, fixed: dict | None = None) -> dict:
+# ---------------------------------------------------------------- files added one at a time
+KEYS = {"roster": ("employee_id", "date"), "workload": ("team", "date"), "absences": ("employee_id", "start")}     # new rows are added to the old ones; other kinds are replaced
+
+
+def extract(sheets: list[dict], plan: list[dict], keep_names: bool) -> dict[str, dict]:
+    """The recognised columns of an upload as plain rows. Columns nobody chose, and personal ones, stop here."""
+    by, out = {s["name"]: s for s in sheets}, {}
+    for p in plan:
+        if not p["kind"] or p["missing"]:
+            continue
+        spec, rows = A.KINDS[p["kind"]]["fields"], by[p["name"]]["rows"]
+        cols = [(c["field"], j) for j, c in enumerate(p["columns"]) if c["field"]]
+        parse = {f: A.date_parser([r[1][j] for r in rows]) for f, j in cols if spec[f]["type"] == "date"}
+        names = person_names(p, by) if p["kind"] == "employees" and keep_names else {}
+        body = []
+        for no, r in rows:
+            v = [parse[f](r[j]) if f in parse else A.to_id(r[j]) if f == "employee_id" else r[j] for f, j in cols]
+            body.append([x.isoformat() if isinstance(x, (date, time)) else x if x is None or isinstance(x, (str, int, float, bool)) else str(x) for x in v] + ([names.get(no)] if names else []))
+        out[p["kind"]] = {"fields": [f for f, _ in cols] + (["name"] if names else []), "rows": body}
+    return out
+
+
+def stored(conn=None) -> dict[str, dict]:
+    return {r["kind"]: {"fields": r["fields"], "rows": r["rows"]} for r in db.q("SELECT kind,fields,rows FROM company_parts", conn=conn)}
+
+
+def combine(old: dict, new: dict) -> tuple[dict, bool]:
+    """-> (all rows, is this the same company?). A staff list that shares few people with the stored one starts a new company."""
+    ids = lambda p: {r[p["fields"].index("employee_id")] for r in p["rows"]}
+    if "employees" in old and "employees" in new:
+        a, b = ids(old["employees"]), ids(new["employees"])
+        if len(a & b) < .5 * min(len(a), len(b)):
+            return new, False
+    out = {**old, **new}
+    for k in KEYS.keys() & old.keys() & new.keys():
+        fields, rows = list(dict.fromkeys(old[k]["fields"] + new[k]["fields"])), []
+        key = lambda f, r: tuple(A.norm(r[f.index(x)]) if x == "team" else r[f.index(x)] for x in KEYS[k])
+        fresh = {key(new[k]["fields"], r) for r in new[k]["rows"]}
+        for p, body in ((old[k], [r for r in old[k]["rows"] if key(old[k]["fields"], r) not in fresh]), (new[k], new[k]["rows"])):
+            rows += [[r[p["fields"].index(f)] if f in p["fields"] else None for f in fields] for r in body]
+        out[k] = {"fields": fields, "rows": rows}
+    return out, True
+
+
+def as_sheets(parts: dict) -> tuple[list[dict], list[dict]]:
+    sheets, plan = [], []
+    for k, p in parts.items():
+        spec = A.KINDS[k]["fields"]
+        days = [j for j, f in enumerate(p["fields"]) if f in spec and spec[f]["type"] == "date"]
+        label = A.KINDS[k]["label"]
+        rows = [(n + 2, [date.fromisoformat(v) if j in days and v else v for j, v in enumerate(r)]) for n, r in enumerate(p["rows"])]
+        sheets.append({"name": label, "headers": p["fields"], "rows": rows})
+        plan.append({"name": label, "kind": k, "missing": [], "columns": [{"header": "Name", "field": None, "how": "personal"} if f == "name" else {"header": spec[f]["label"], "field": f, "how": "known"} for f in p["fields"]]})
+    return sheets, plan
+
+
+def understand(raw, fixed, keep_names):
     sheets = read_sheets(raw)
     plan = recognise(sheets, fixed)
-    data, bad, same = convert(sheets, plan)
+    parts, same_company = combine(stored(), extract(sheets, plan, keep_names))
+    d, bad, same = convert(*as_sheets(parts))
+    used = Counter(p["kind"] for p in plan if p["kind"])
+    for k, n in used.items():
+        if n > 1:
+            bad.error(f"Two sheets are marked as {A.KINDS[k]['label']}. Choose one.")
+    for p in plan:
+        for m in p["missing"]:
+            bad.error(f"Sheet '{p['name']}' needs a column for '{m}'.")
+    if not used:
+        bad.error("Nothing in this file was recognised. Use the template, or choose what each sheet holds.")
+    elif "employees" in bad.missing:
+        bad.error("Start with the list of employees: who works in which team.")
+    return sheets, plan, parts, same_company, d, bad, same
+
+
+def status_of(d: dict, bad: Problems) -> dict:
+    days = [x for w in d["work"].values() for x in w]
+    return {"employees": len(d["people"]), "teams": len(d["team_dept"]), "departments": len(set(d["team_dept"].values())), "shifts": len(d["roster"]), "days_of_work": (max(days) - min(days)).days + 1 if days else 0, "open_tasks": len(d["tasks"]),
+            "week_start": d["anchor"].isoformat() if d["anchor"] else None, "still_needed": [A.KINDS[k]["label"] for k in bad.missing]}
+
+
+def preview(raw: bytes | list, fixed: dict | None = None) -> dict:
+    sheets, plan, parts, same_company, data, bad, same = understand(raw, fixed, True)
     for p in plan:
         by = next(s for s in sheets if s["name"] == p["name"])
         for j, c in enumerate(p["columns"]):
             vals = [str(r[1][j])[:30] for r in by["rows"][:40] if not A.blank(r[1][j])]
             c["examples"] = [] if c["how"] == "personal" else list(dict.fromkeys(v.removesuffix(" 00:00:00") for v in vals))[:3]
-    days = [d for w in data["work"].values() for d in w]
-    return {"sheets": plan, "same_names": same, "errors": bad.errors, "warnings": bad.warnings, "ready": not bad.errors,
-            "summary": {"employees": len(data["people"]), "teams": len(data["team_dept"]), "departments": len(set(data["team_dept"].values())), "shifts": len(data["roster"]), "days_of_work": (max(days) - min(days)).days + 1 if days else 0, "open_tasks": len(data["tasks"]),
-                        "week_start": data["anchor"].isoformat() if data["anchor"] else None},
+    return {"sheets": plan, "same_names": same, "errors": bad.errors, "warnings": bad.warnings, "ready": not bad.errors, "new_company": not same_company, "has_names": any(p["name"] for p in data["people"].values()),
+            "summary": status_of(data, bad),
             "fields": {k: {"label": v["label"], "required": v["required"], "fields": {f: {"label": s["label"], "required": s["required"]} for f, s in v["fields"].items()}} for k, v in A.KINDS.items()}, "ai": llm.configured()}
 
 
 # ---------------------------------------------------------------- loading
-def load(raw: bytes | list, fixed: dict | None, org: str, actor: str) -> dict:
-    sheets = read_sheets(raw)
-    plan = recognise(sheets, fixed)
-    d, bad, same = convert(sheets, plan)
+def attendance_rows(conn) -> list[dict]:
+    return db.q("SELECT s.id,t.name team,s.work_date,s.calendar_date,s.date_check,s.department_check,s.created_by,s.created_at,e.code,r.status,r.time_in,r.time_out FROM attendance_sheets s JOIN teams t ON t.id=s.team_id "
+                "JOIN attendance_records r ON r.sheet_id=s.id JOIN employees e ON e.id=r.employee_id ORDER BY s.id,r.id", conn=conn)
+
+
+def restore_attendance(conn, rows: list[dict]):
+    """Daily attendance outlives a new upload for everyone who is still in the company."""
+    team = {r["name"].casefold(): r["id"] for r in conn.execute("SELECT id,name FROM teams").fetchall()}
+    emp, sheet = {r["code"]: r["id"] for r in conn.execute("SELECT id,code FROM employees").fetchall()}, {}
+    for r in rows:
+        if r["code"] not in emp or r["team"].casefold() not in team:
+            continue
+        if r["id"] not in sheet:
+            sheet[r["id"]] = conn.execute("INSERT INTO attendance_sheets(team_id,work_date,calendar_date,date_check,department_check,created_by,created_at) VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING id",
+                                          (team[r["team"].casefold()], *(r[k] for k in ("work_date", "calendar_date", "date_check", "department_check", "created_by", "created_at")))).fetchone()["id"]
+        conn.execute("INSERT INTO attendance_records(sheet_id,employee_id,status,time_in,time_out) VALUES (%s,%s,%s,%s,%s)", (sheet[r["id"]], emp[r["code"]], r["status"], r["time_in"], r["time_out"]))
+
+
+def load(raw: bytes | list, fixed: dict | None, org: str, actor: str, keep_names: bool = False) -> dict:
+    sheets, plan, parts, same_company, d, bad, same = understand(raw, fixed, keep_names)
     if bad.errors:
         raise BadFile(bad.errors[0])
-    anchor = d["anchor"]
+    ready = not bad.missing                          # without shifts or daily work, only the people are set up
+    anchor = d["anchor"] or coming_monday()
     dept_id = {n: i + 1 for i, n in enumerate(dict.fromkeys(d["team_dept"].values()))}
     team_id = {n: i + 1 for i, n in enumerate(d["team_dept"])}
     order = sorted(d["people"], key=lambda i: (team_id[d["people"][i]["team"]], i))
     emp_id = {i: n + 1 for n, i in enumerate(order)}
-    code = {i: f"EMP-{n:03d}" for i, n in emp_id.items()}
+    code = {i: i for i in order}
     rates = [p["rate"] for p in d["people"].values() if p["rate"]]
     usual = round(sum(rates) / len(rates), 2) if rates else DEFAULT_RATE
     names = dict.fromkeys([s for p in d["people"].values() for s in p["skills"]] + [t["skill"] for t in d["tasks"] if t["skill"]])
@@ -373,39 +489,40 @@ def load(raw: bytes | list, fixed: dict | None, org: str, actor: str) -> dict:
         needs += [(team_id[t], skill_id["Team-specific training"], 1) for t in generic]
         notes.append(f"No shared skill is recorded for {', '.join(generic[:4])}{' and others' if len(generic) > 4 else ''}, so nobody from another team can cover there")
 
-    first = max(min(x for w in d["work"].values() for x in w), anchor - timedelta(days=MAX_DAYS))
-    days = [first + timedelta(days=i) for i in range((anchor - first).days)]
-    on = defaultdict(Counter)
-    for (i, day), s in d["roster"].items():
-        on[d["people"][i]["team"], day][s] += 1
-    workload, gaps = [], 0
-    for t, tid in team_id.items():
-        w = d["work"][t]
-        open_days = {k for k in range(7) if sum(w.get(x, [0])[0] > 0 for x in days if x.weekday() == k) >= .3 * max(1, sum(x.weekday() == k for x in days))}
-        usual_day = {k: float(np.median([w[x][0] for x in w if x.weekday() == k] or [0])) for k in range(7)}
-        for x in days:
-            if x in w:
-                dem, back, ot = w[x]
-            else:                               # a forgotten day is filled with that weekday's median, and reported
-                dem, back, ot = (usual_day[x.weekday()], 0.0, 0.0) if x.weekday() in open_days else (0.0, 0.0, 0.0)
-                gaps += x.weekday() in open_days
-            heads = sum(on[t, x].values())
-            workload.append((tid, x, round(dem, 2), round(heads * 8 * P if heads else dem, 2), round(dem, 2), round(back, 2), round(ot, 2), "history", ""))
-    if gaps:
-        notes.append(f"{gaps} missing days of work were filled with the usual value for that weekday")
+    workload, slots, shares = [], {}, {}
+    if ready:
+        first = max(min(x for w in d["work"].values() for x in w), anchor - timedelta(days=MAX_DAYS))
+        days = [first + timedelta(days=i) for i in range((anchor - first).days)]
+        on = defaultdict(Counter)
+        for (i, day), s in d["roster"].items():
+            on[d["people"][i]["team"], day][s] += 1
+        gaps = 0
+        for t, tid in team_id.items():
+            w = d["work"][t]
+            open_days = {k for k in range(7) if sum(w.get(x, [0])[0] > 0 for x in days if x.weekday() == k) >= .3 * max(1, sum(x.weekday() == k for x in days))}
+            usual_day = {k: float(np.median([w[x][0] for x in w if x.weekday() == k] or [0])) for k in range(7)}
+            for x in days:
+                if x in w:
+                    dem, back, ot = w[x]
+                else:                               # a forgotten day is filled with that weekday's median, and reported
+                    dem, back, ot = (usual_day[x.weekday()], 0.0, 0.0) if x.weekday() in open_days else (0.0, 0.0, 0.0)
+                    gaps += x.weekday() in open_days
+                heads = sum(on[t, x].values())
+                workload.append((tid, x, round(dem, 2), round(heads * 8 * P if heads else dem, 2), round(dem, 2), round(back, 2), round(ot, 2), "history", ""))
+        if gaps:
+            notes.append(f"{gaps} missing days of work were filled with the usual value for that weekday")
 
-    slots, shares = {}, {}
-    window = [anchor + timedelta(days=i) for i in range(-28, 7)]
-    for t in team_id:
-        c = Counter()
-        for x in window:
-            c += on[t, x]
-        tot = sum(c.values())
-        shares[t] = {s: n / tot for s, n in c.items() if n >= .05 * tot}
-        busy = {x.weekday() for x in window if sum(on[t, x].values())}
-        for x in window:
-            for s in set(on[t, x]) | (set(shares[t]) if x >= anchor and x.weekday() in busy else set()):
-                slots[t, x, s] = len(slots) + 1
+        window = [anchor + timedelta(days=i) for i in range(-28, 7)]
+        for t in team_id:
+            c = Counter()
+            for x in window:
+                c += on[t, x]
+            tot = sum(c.values())
+            shares[t] = {s: n / tot for s, n in c.items() if n >= .05 * tot}
+            busy = {x.weekday() for x in window if sum(on[t, x].values())}
+            for x in window:
+                for s in set(on[t, x]) | (set(shares[t]) if x >= anchor and x.weekday() in busy else set()):
+                    slots[t, x, s] = len(slots) + 1
 
     def shift_rows():
         for (t, x, s), sid in slots.items():
@@ -414,29 +531,39 @@ def load(raw: bytes | list, fixed: dict | None, org: str, actor: str) -> dict:
             yield sid, team_id[t], x, s, START_HOUR[s], 8, round(day[s] / sum(day.values()), 3)
 
     with db.tx() as conn:
-        seed.lock_free(conn)
-        conn.execute("TRUNCATE " + ",".join(seed.TABLES) + " RESTART IDENTITY CASCADE")
-        for t in ("checkpoints", "checkpoint_blobs", "checkpoint_writes"):
-            if conn.execute("SELECT to_regclass(%s) r", (f"{db.SCHEMA}.{t}",)).fetchone()["r"]:
-                conn.execute(f"TRUNCATE {t}")
-        put = lambda table, cols, rows: seed._copy(conn, table, cols.split(), rows)
+        dataset.lock_free(conn)
+        if same_company:
+            checked, seen = forecasts.compare(d["work"], conn), attendance_rows(conn)
+        else:
+            checked, seen = 0, []
+            conn.execute("TRUNCATE forecast_checks")
+        limits = {r["key"]: r["value"] for r in db.q("SELECT key,value FROM operating_rules", conn=conn)} if same_company else {}
+        dataset.empty(conn)
+        put = lambda table, cols, rows: dataset._copy(conn, table, cols.split(), rows)
         put("departments", "id code name weekly_budget", [(i, f"D{i:02d}", n, d["budget"].get(n)) for n, i in dept_id.items()])
         put("teams", "id code name department_id", [(i, f"T{i:02d}", n, dept_id[d["team_dept"][n]]) for n, i in team_id.items()])
         put("skills", "id code name specialist", [(i, f"S{i:03d}", n, n in d["certified"]) for n, i in skill_id.items()])
         put("team_requirements", "team_id skill_id min_level", needs)
-        put("employees", seed.COLS["employees"], [(emp_id[i], code[i], code[i], team_id[p["team"]], p["role"], p["rate"] or usual, 40, 1, p["extra"], True) for i, p in d["people"].items()])
-        put("employee_skills", seed.COLS["employee_skills"], [(emp_id[i], skill_id[s], lv, c) for i, p in d["people"].items() for s, (lv, c) in p["skills"].items() if lv >= 1])
-        put("availability", seed.COLS["availability"], [(n, k, True) for n in emp_id.values() for k in range(7)])
-        put("shifts", seed.COLS["shifts"], shift_rows())
-        put("shift_assignments", seed.COLS["shift_assignments"], [(emp_id[i], x, slots[d["people"][i]["team"], x, s], "roster", False) for (i, x), s in d["roster"].items() if (d["people"][i]["team"], x, s) in slots])
-        put("absence_records", seed.COLS["absence_records"], [(emp_id[i], a, b, "Planned leave", "history") for i, a, b in d["away"]])
-        put("workload_records", seed.COLS["workload_records"], workload)
-        put("tasks", seed.COLS["tasks"], [(n, f"TSK-{n:04d}", t["title"], team_id[t["team"]], None, t["priority"], 3, t["hours"], "in_progress" if t["owner"] else "open", emp_id.get(t["owner"]), anchor - timedelta(days=1), max(t["due"], anchor - timedelta(days=60)) if t["due"] else anchor + timedelta(days=7), None, "history")
+        put("employees", dataset.COLS["employees"], [(emp_id[i], code[i], p["name"] or i, team_id[p["team"]], p["role"], p["rate"] or usual, 40, 1, p["extra"], True) for i, p in d["people"].items()])
+        put("employee_skills", dataset.COLS["employee_skills"], [(emp_id[i], skill_id[s], lv, c) for i, p in d["people"].items() for s, (lv, c) in p["skills"].items() if lv >= 1])
+        put("availability", dataset.COLS["availability"], [(n, k, True) for n in emp_id.values() for k in range(7)])
+        put("shifts", dataset.COLS["shifts"], shift_rows())
+        put("shift_assignments", dataset.COLS["shift_assignments"], [(emp_id[i], x, slots[d["people"][i]["team"], x, s], "roster", False) for (i, x), s in d["roster"].items() if (d["people"][i]["team"], x, s) in slots])
+        put("absence_records", dataset.COLS["absence_records"], [(emp_id[i], a, b, "Planned leave", "history") for i, a, b in d["away"]])
+        put("workload_records", dataset.COLS["workload_records"], workload)
+        put("tasks", dataset.COLS["tasks"], [(n, f"TSK-{n:04d}", t["title"], team_id[t["team"]], None, t["priority"], 3, t["hours"], "in_progress" if t["owner"] else "open", emp_id.get(t["owner"]), anchor - timedelta(days=1), max(t["due"], anchor - timedelta(days=60)) if t["due"] else anchor + timedelta(days=7), None, "history")
                                           for n, t in enumerate(d["tasks"], 1)])
-        put("task_requirements", seed.COLS["task_requirements"], [(n, skill_id[t["skill"]], 3 if t["certified"] else 2, t["certified"]) for n, t in enumerate(d["tasks"], 1) if t["skill"]])
-        put("operating_rules", "key label value unit min_value max_value", seed.RULES)
-        put("planning_assumptions", "key label value", [a for a in seed.ASSUMPTIONS if not a[0].startswith("demand_bias")] + [(f"demand_bias:D{i:02d}", f"Forecast correction for {n}", 1.0) for n, i in dept_id.items()])
-        conn.execute("INSERT INTO demo_state(id,anchor_date,mode,org_name,notes) VALUES (1,%s,'uploaded',%s,%s)", (anchor, org, db.J(notes)))
+        put("task_requirements", dataset.COLS["task_requirements"], [(n, skill_id[t["skill"]], 3 if t["certified"] else 2, t["certified"]) for n, t in enumerate(d["tasks"], 1) if t["skill"]])
+        put("operating_rules", "key label value unit min_value max_value", [(k, label, limits.get(k, v), *rest) for k, label, v, *rest in dataset.RULES])
+        put("planning_assumptions", "key label value", dataset.ASSUMPTIONS + [(f"demand_bias:D{i:02d}", f"Forecast correction for {n}", 1.0) for n, i in dept_id.items()])
+        conn.execute("INSERT INTO demo_state(id,anchor_date,mode,org_name,notes) VALUES (1,%s,%s,%s,%s)", (anchor, "uploaded" if ready else "setup", org, db.J(notes)))
+        conn.execute("DELETE FROM company_parts")
+        for k, p in parts.items():
+            if ready and k in KEYS:                  # old rows the planner no longer reads are dropped
+                day, keep = p["fields"].index(KEYS[k][1]), (anchor - timedelta(days=60 if k == "roster" else MAX_DAYS)).isoformat()
+                p["rows"] = [r for r in p["rows"] if r[day] and r[day] >= keep]
+            conn.execute("INSERT INTO company_parts(kind,fields,rows) VALUES (%s,%s,%s)", (k, db.J(p["fields"]), db.J(p["rows"])))
+        restore_attendance(conn, seen)
         # Remember the headings a person had to correct. Built-in names always win over these.
         for p in plan:
             for c in p["columns"]:
@@ -445,8 +572,7 @@ def load(raw: bytes | list, fixed: dict | None, org: str, actor: str) -> dict:
         db.audit(actor, "company.loaded", detail={"employees": len(d["people"]), "teams": len(team_id), "shifts": len(d["roster"])}, conn=conn)
     from .graph_store import graph
     graph().rebuild_base()
-    return {"organisation": org, "employees": len(d["people"]), "teams": len(team_id), "week_start": anchor.isoformat(), "notes": notes, "same_names": same,
-            "codes": [{"your_id": i, "code": code[i]} for i in order]}         # returned once, never stored
+    return {"organisation": org, "employees": len(d["people"]), "teams": len(team_id), "week_start": anchor.isoformat(), "notes": notes, "same_names": same, "checked_teams": checked, "ready": ready, "still_needed": [A.KINDS[k]["label"] for k in bad.missing]}
 
 
 # ---------------------------------------------------------------- template and sample company
@@ -478,26 +604,39 @@ def _book(sheets: list[tuple[str, list[str], list[list], str | None]]) -> bytes:
     return f.getvalue()
 
 
-def template() -> bytes:
-    m = seed.current_anchor()
-    return _book([
+def coming_monday() -> date:
+    t = date.today()
+    return t + timedelta(days=(7 - t.weekday()) % 7)
+
+
+PEOPLE_SHEETS = {"Employees", "Skills", "Budgets", "Staff List", "Competencies", "Budget"}
+
+
+def only(sheets: list[tuple], part: str | None) -> list[tuple]:
+    """One of the two files: who works where, or the week's shifts and work."""
+    return [s for s in sheets if part is None or s[0] == "Read me" or (s[0] in PEOPLE_SHEETS) == (part == "people")]
+
+
+def template(part: str | None = None) -> bytes:
+    m = coming_monday()
+    return _book(only([
         ("Read me", ["Sheet", "What to fill in", "Needed?"], [
-            ["Employees", "One row per person. Leave names out: they are not used.", "Yes"], ["Shifts", "One row per person per day, for next week. The last four weeks help too.", "Yes"],
+            ["Employees", "One row per person. A name column is optional.", "Yes"], ["Shifts", "One row per person per day: last week or next week. The last four weeks help too.", "Yes"],
             ["Daily work", f"Hours of work each team had, per day, for at least {MIN_DAYS} days up to yesterday.", "Yes"], ["Skills", "Who can do what. Without it, nobody can be moved between teams.", "Recommended"],
             ["Time away", "Leave that falls in the planning week.", "Optional"], ["Open tasks", "Work waiting for someone.", "Optional"], ["Budgets", "Weekly staff budget per department.", "Optional"],
             ["Your own headings are fine", "The app recognises names such as 'Staff No.' or 'رقم الموظف'.", ""]], None),
-        ("Employees", ["Employee ID", "Department", "Team", "Job role", "Hourly pay", "Open to extra shifts"], [["1001", "Operations", "Reception", "Receptionist", 40, "Yes"]], None),
+        ("Employees", ["Employee ID", "Name", "Department", "Team", "Job role", "Hourly pay", "Open to extra shifts"], [["1001", "Example Person", "Operations", "Reception", "Receptionist", 40, "Yes"]], None),
         ("Skills", ["Employee ID", "Skill", "Level (1 to 5)", "Certified"], [["1001", "Guest service", 4, "No"]], None),
         ("Shifts", ["Employee ID", "Date", "Shift"], [["1001", m, "Morning"]], None),
         ("Daily work", ["Team", "Date", "Hours of work needed", "Backlog hours", "Overtime hours"], [["Reception", m - timedelta(days=1), 42.5, 0, 0]], None),
         ("Time away", ["Employee ID", "First day away", "Last day away"], [["1001", m + timedelta(days=2), m + timedelta(days=3)]], None),
         ("Open tasks", ["Team", "Task", "Estimated hours", "Due date", "Priority", "Skill needed", "Certificate needed", "Owner (employee ID)"], [["Reception", "Group arrival plan", 3, m + timedelta(days=4), "High", "Guest service", "No", None]], None),
-        ("Budgets", ["Department", "Weekly budget"], [["Operations", 60000]], None)])
+        ("Budgets", ["Department", "Weekly budget"], [["Operations", 60000]], None)], part))
 
 
-def sample() -> bytes:
-    """A fictional hotel whose headings are deliberately messy, to show the recognition at work."""
-    rng, m = np.random.default_rng(11), seed.current_anchor()
+def sample(monday: date | None = None, part: str | None = None) -> bytes:
+    """An example file: an invented hotel whose headings are deliberately messy. Nothing is loaded from it unless a person uploads it."""
+    rng, m = np.random.default_rng(11), coming_monday() if monday is None else monday
     crews = [("Front Desk", "Guest Services", 11, .97, 1.42, "Front Desk Agent", 38, "Guest relations", "Booking system"), ("Concierge", "Guest Services", 7, .84, 1.0, "Concierge", 40, "Guest relations", "Local knowledge"),
              ("Housekeeping", "Rooms", 14, .86, 1.0, "Room Attendant", 30, "Room preparation", "Linen handling"), ("Laundry", "Rooms", 8, .84, .62, "Laundry Attendant", 28, "Linen handling", "Machine operation"),
              ("Restaurant", "Food and Beverage", 12, .85, .66, "Waiter", 32, "Table service", "Guest relations"), ("Kitchen", "Food and Beverage", 10, .87, 1.0, "Cook", 42, "Food safety", "Food preparation")]
@@ -533,7 +672,7 @@ def sample() -> bytes:
     for i in range(24):
         hard = i % 3 == 0
         jobs.append(["Front Desk", f"{'Guest complaint' if hard else 'Group arrival'} {i + 1:02d}", 3 if hard else 2, (m + timedelta(days=int(rng.integers(1, 7)))).strftime("%d/%m/%Y"), "P1" if hard else "Normal", "Complaint handling" if hard else "Booking system", "Y" if hard else "N"])
-    return _book([("Staff List", ["Staff No.", "Full Name", "Division", "Crew", "Designation", "Rate/Hr", "OK for OT?", "Mobile"], staff, "Marina View Hotel (fictional company, invented people)"),
+    return _book(only([("Staff List", ["Staff No.", "Full Name", "Division", "Crew", "Designation", "Rate/Hr", "OK for OT?", "Mobile"], staff, "Marina View Hotel (fictional company, invented people)"),
                   ("Competencies", ["رقم الموظف", "Competency", "Proficiency", "Cert?"], comp, None), ("Duty Roster", ["Emp #", "Duty Date", "Shft"], duty, None), ("Daily Load", ["Crew Name", "Day", "Work Hrs Reqd", "Pending hrs", "OT hrs"], load, None),
                   ("Leave", ["Staff ID", "From", "Until"], leave, None), ("Tickets", ["Unit", "Subject", "Effort", "Deadline", "Urgency", "Required Skill", "Certified only"], jobs, None),
-                  ("Budget", ["Division", "Budget per week"], [["Guest Services", 32000], ["Rooms", 30000], ["Food and Beverage", 36000]], None)])
+                  ("Budget", ["Division", "Budget per week"], [["Guest Services", 32000], ["Rooms", 30000], ["Food and Beverage", 36000]], None)], part))

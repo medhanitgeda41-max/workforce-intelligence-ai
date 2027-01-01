@@ -7,8 +7,9 @@ from datetime import date
 
 import pytest
 
-from app import db, graph_store, seed
+from app import db, graph_store
 from app.workflow import Runner
+from . import synthetic
 
 if "test" not in os.environ["DATABASE_URL"]:
     raise SystemExit("Refusing to run: the test database name must contain 'test'")
@@ -30,12 +31,12 @@ def runner(schema):
 @pytest.fixture
 def calm(schema):
     db.q("UPDATE workflow_runs SET status='FAILED'")
-    seed.reset("test", ANCHOR)
+    synthetic.reset("test", ANCHOR)
 
 
 @pytest.fixture
 def crisis(calm):
-    seed.inject_crisis("test")
+    synthetic.inject_crisis("test")
 
 
 @pytest.fixture

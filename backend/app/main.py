@@ -4,7 +4,7 @@ import binascii
 import logging
 import threading
 from contextlib import asynccontextmanager
-from datetime import date, timedelta
+from datetime import date
 from typing import TYPE_CHECKING, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
@@ -12,10 +12,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from . import attendance, auth, context, db, imports, llm, seed, tools
+from . import attendance, auth, chat, context, dataset, db, forecasts, imports, llm, tools
 from .auth import User, current, need, throttle
 from .config import settings
-from .engine import optimizer as opt
 from .graph_store import graph
 from .schemas import Conflict
 
@@ -56,8 +55,8 @@ def warm_up(stop: threading.Event):
 async def lifespan(_: FastAPI):
     settings().check()
     db.migrate()
-    if not db.one("SELECT 1 FROM demo_state"):
-        seed.reset("system:first-start")
+    if db.one("SELECT 1 FROM demo_state WHERE mode='demo'"):
+        dataset.clear("system:simulated-data-removed")       # older versions started with an invented company
     stop = threading.Event()
     threading.Thread(target=warm_up, args=(stop,), name="warm-up", daemon=True).start()
     yield
@@ -66,7 +65,7 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="Workforce Intelligence AI", version="1.0.0", lifespan=lifespan,
-              description="Decision support for workforce planning. All data is synthetic and belongs to a fictional organisation.")
+              description="Workforce forecasting and cost-optimised shift planning on a company's own uploaded data.")
 
 
 @app.middleware("http")
@@ -82,8 +81,9 @@ async def crash(request: Request, call_next):
 app.add_middleware(CORSMiddleware, allow_origins=settings().origins, allow_methods=["GET", "POST", "PUT"], allow_headers=["Authorization", "Content-Type"])
 
 
+@app.exception_handler(context.NoData)
 @app.exception_handler(Conflict)
-@app.exception_handler(seed.Busy)
+@app.exception_handler(dataset.Busy)
 async def conflict(_: Request, e: Exception):
     return JSONResponse({"detail": str(e)}, 409)
 
@@ -112,7 +112,7 @@ def ready():
         kg = graph().status()
     except Exception as e:
         return JSONResponse({"status": "unavailable", "postgresql": {"connected": False, "error": type(e).__name__}}, 503)
-    return {"status": "ok" if kg["connected"] else "degraded", "postgresql": pg, "evidence_graph": kg, "reasoning": llm.mode(), "data": (db.one("SELECT mode m FROM demo_state") or {"m": "demo"})["m"].replace("demo", "synthetic")}
+    return {"status": "ok" if kg["connected"] else "degraded", "postgresql": pg, "evidence_graph": kg, "reasoning": llm.mode(), "data": (db.one("SELECT mode m FROM demo_state") or {"m": "empty"})["m"]}
 
 
 class SignIn(BaseModel):
@@ -133,105 +133,55 @@ def sign_in(b: SignIn):
     return r
 
 
-# ---------------------------------------------------------------- dashboard reads
-def snapshot():
+# ---------------------------------------------------------------- forecast, roster and chat
+@app.get("/state", tags=["company"])
+def state(_: User = Depends(current)):
+    """What is loaded, and which step comes next."""
+    st = db.one("SELECT anchor_date,mode,org_name,notes FROM demo_state")
+    run = db.one("SELECT id,status,headline,error,created_at FROM workflow_runs ORDER BY created_at DESC LIMIT 1")
+    parts = {r["kind"]: {"rows": r["n"], "updated_at": r["updated_at"]} for r in db.q("SELECT kind,jsonb_array_length(rows) n,updated_at FROM company_parts")}
+    days = db.one("SELECT min(work_date) a,max(work_date) b FROM workload_records WHERE run_id=''")
+    return {"stage": st["mode"] if st else "empty", "organisation": st["org_name"] if st else None, "week_start": st["anchor_date"] if st else None, "notes": st["notes"] if st else [], "parts": parts, "run": run, "locked": bool(settings().judge_access_code),
+            "employees": db.one("SELECT count(*) n FROM employees")["n"], "teams": db.q("SELECT t.name,d.name department,count(e.id) people FROM teams t JOIN departments d ON d.id=t.department_id LEFT JOIN employees e ON e.team_id=t.id GROUP BY t.id,d.id ORDER BY t.id"),
+            "work_from": days["a"], "work_to": days["b"], "attendance_days": db.one("SELECT count(DISTINCT work_date) n FROM attendance_sheets")["n"]}
+
+
+@app.get("/forecast", tags=["forecast"])
+def forecast(_: User = Depends(current)):
+    return forecasts.live()
+
+
+@app.get("/roster", tags=["plan"])
+def roster(plan_id: str | None = None, u: User = Depends(current)):
+    """Next week's shifts per person. With a plan that is not applied yet, its changes are shown in place."""
     c = context.load()
-    return c, opt.evaluate(c, [], list(c["teams"]))
-
-
-@app.get("/overview", tags=["dashboard"])
-def overview(_: User = Depends(current)):
-    c, m = snapshot()
-    a = context.anchor()
-    st = db.one("SELECT * FROM demo_state")
-    tasks = db.one("SELECT count(*) FILTER (WHERE status<>'done') open, count(*) FILTER (WHERE status<>'done' AND assignee_id IS NULL) unassigned, count(*) FILTER (WHERE status<>'done' AND due_on<%s) overdue FROM tasks", (a,))
-    trend = db.q("SELECT work_date date, sum(demand_hours)::float demand, sum(capacity_hours)::float capacity, sum(overtime_hours)::float overtime, sum(backlog_hours)::float backlog FROM workload_records WHERE run_id='' AND work_date>=%s GROUP BY 1 ORDER BY 1", (a - timedelta(days=28),))
-    depts: dict = {}
-    for v in m["per_team"].values():
-        depts.setdefault(v["department"], []).append(v)
-    covered = sum(1 for t in c["teams"] if any(tools.skill_match(e["skills"], c["team_req"][t])["qualified"] for e in c["emps"].values() if e["team"] != t))
-    holders = db.q("SELECT s.name, count(*) FILTER (WHERE es.certified) certified FROM skills s LEFT JOIN employee_skills es ON es.skill_id=s.id WHERE s.specialist GROUP BY 1 ORDER BY 2,1")
-    last = db.one("SELECT id,status,headline,created_at FROM workflow_runs ORDER BY created_at DESC LIMIT 1")
-    away = sum(1 for e in c["emps"].values() if e["absent"])
-    return {"organisation": st["org_name"], "week_start": a, "crisis_active": st["crisis_injected"], "employees": len(c["emps"]), "available": len(c["emps"]) - away, "away": away,
-            "coverage": m["coverage_overall"], "projected_overtime": m["overtime_hours"], "balance_index": m["balance_index"], "tasks": tasks, "trend": trend,
-            "departments": [{"name": k, "coverage": round(sum(x["coverage"] * x["demand"] for x in v) / max(1, sum(x["demand"] for x in v)), 1), "utilisation": round(sum(x["utilisation"] for x in v) / len(v), 1),
-                             "overtime": round(sum(x["overtime_hours"] for x in v), 1), "teams": v} for k, v in depts.items()],
-            "skills_coverage": round(100 * covered / len(c["teams"])), "scarcest_skills": holders[:4],
-            "alerts": db.q("SELECT id,kind,severity,message,evidence_ids,run_id,created_at FROM workforce_alerts WHERE status='open' ORDER BY id DESC LIMIT 10"),
-            "pending_approvals": db.one("SELECT count(*) n FROM approval_requests WHERE status='pending'")["n"], "last_run": last, "reasoning": llm.mode()}
-
-
-@app.get("/workforce", tags=["dashboard"])
-def workforce(u: User = Depends(current)):
-    c = context.load()
-    rows = db.q("SELECT e.id,e.code,e.display_name name,e.job_role role,e.experience_years experience,t.name team,d.name department FROM employees e JOIN teams t ON t.id=e.team_id JOIN departments d ON d.id=t.department_id ORDER BY e.id")
+    p = db.one("SELECT status FROM workforce_plans WHERE id=%s", (plan_id,)) if plan_id else None
+    if plan_id and not p:
+        raise HTTPException(404, "Plan not found")
+    name = {e["id"]: e["display_name"] for e in db.q("SELECT id,display_name FROM employees")}
+    acts = tools.as_actions(tools.plan_rows(plan_id), context.anchor()) if p else []
+    new = {(a["employee_id"], a["day"]): a["to_shift_id"] for a in acts if a["action"] != "assign_task"}
     out = []
-    for r in rows:
-        e = c["emps"][r["id"]]
-        if u.role == "viewer":
-            r.pop("name")                       # viewers only ever see anonymous codes
-        out.append({**r, "scheduled_hours": e["hours"], "avg_week_hours": e["avg_hours"], "high_load": e["avg_hours"] >= c["rules"]["high_load_hours"], "away": bool(e["absent"]), "open_to_extra": e["extra_ok"], "skills": len(e["skills"])})
-    return {"employees": out, "high_load_hours": c["rules"]["high_load_hours"], "names_hidden": u.role == "viewer"}
+    for i, e in c["emps"].items():
+        days = {**e["days"], **{d: s for (x, d), s in new.items() if x == i}}
+        cells = [({"shift": c["slots"][days[d]]["type"], "team": c["teams"][c["slots"][days[d]]["team"]]["name"], "changed": (i, d) in new} if d in days else None) for d in range(7)]
+        out.append({"code": e["code"], "name": e["code"] if u.role == "viewer" else name[i], "team": c["teams"][e["team"]]["name"], "days": cells, "away": sorted(e["absent"])})
+    return {"week_start": c["anchor"], "people": out}
 
 
-@app.get("/shifts", tags=["dashboard"])
-def shifts(_: User = Depends(current)):
-    c = context.load()
-    return {"week_start": c["anchor"], "teams": [{"id": k, "name": t["name"], "department": t["dept"]} for k, t in c["teams"].items()],
-            "shifts": [{"id": s["id"], "team_id": s["team"], "day": s["day"], "date": s["date"], "type": s["type"], "needed": round(s["need"], 1), "assigned": len(s["assigned"]), "coverage": round(100 * min(1, len(s["assigned"]) / s["need"])) if s["need"] else 100} for s in c["slots"].values()]}
+class Message(BaseModel):
+    role: Literal["user", "assistant"]
+    text: str = Field(max_length=2000)
 
 
-@app.get("/departments", tags=["dashboard"])
-def departments(_: User = Depends(current)):
-    c, m = snapshot()
-    size, cost = {}, {}
-    for e in c["emps"].values():
-        size[e["team"]] = size.get(e["team"], 0) + 1
-        cost[e["team"]] = cost.get(e["team"], 0) + e["hours"] * e["rate"]
-    backlog = {r["team_id"]: r["n"] for r in db.q("SELECT team_id,count(*) n FROM tasks WHERE status<>'done' GROUP BY 1")}
-    out: dict = {}
-    for t, v in c["teams"].items():
-        x = m["per_team"][str(t)]
-        d = out.setdefault(v["dept"], {"name": v["dept"], "budget": c["budgets"][v["dept"]], "projected_cost": 0, "teams": []})
-        d["projected_cost"] = round(d["projected_cost"] + cost[t] + x["overtime_cost"])
-        d["teams"].append({"id": t, **{k: x[k] for k in ("team", "coverage", "utilisation", "overtime_hours", "end_backlog")}, "staff": size[t], "open_tasks": backlog.get(t, 0)})
-    return list(out.values())
+class Ask(BaseModel):
+    question: str = Field(min_length=1, max_length=500)
+    earlier: list[Message] = Field(default_factory=list, max_length=20)
 
 
-@app.get("/skills", tags=["dashboard"])
-def skills(_: User = Depends(current)):
-    s = db.q("SELECT s.id,s.name,s.specialist,count(es.employee_id) holders,count(*) FILTER (WHERE es.certified) certified,round(avg(es.level),1)::float avg_level,"
-             "(SELECT count(*) FROM task_requirements r JOIN tasks t ON t.id=r.task_id WHERE r.skill_id=s.id AND t.status<>'done') open_tasks,"
-             "(SELECT count(*) FROM task_requirements r JOIN tasks t ON t.id=r.task_id WHERE r.skill_id=s.id AND t.status<>'done' AND t.assignee_id IS NULL) unassigned FROM skills s LEFT JOIN employee_skills es ON es.skill_id=s.id GROUP BY s.id ORDER BY s.id")
-    mx = db.q("SELECT d.name department,es.skill_id,count(*) n FROM employee_skills es JOIN employees e ON e.id=es.employee_id JOIN teams t ON t.id=e.team_id JOIN departments d ON d.id=t.department_id GROUP BY 1,2")
-    return {"skills": s, "matrix": mx, "departments": [d["name"] for d in db.q("SELECT name FROM departments ORDER BY id")]}
-
-
-@app.get("/workload", tags=["dashboard"])
-def workload(_: User = Depends(current)):
-    a = context.anchor()
-    daily = db.q("SELECT t.name team,w.work_date date,w.demand_hours::float demand,w.capacity_hours::float capacity,w.backlog_hours::float backlog,w.overtime_hours::float overtime FROM workload_records w JOIN teams t ON t.id=w.team_id WHERE run_id='' AND work_date>=%s ORDER BY t.id,work_date", (a - timedelta(days=21),))
-    p, _, _ = tools.get_productivity_metrics(tools.TeamsIn())
-    return {"daily": daily, "productivity": p}
-
-
-@app.get("/forecast", tags=["dashboard"])
-def forecast(run_id: str | None = None, _: User = Depends(current)):
-    r = db.one("SELECT run_id FROM demand_forecasts WHERE run_id=COALESCE(%s,run_id) ORDER BY id DESC LIMIT 1", (run_id,))
-    if not r:
-        return {"run_id": None, "teams": []}
-    a, rid = context.anchor(), r["run_id"]
-    fc = db.q("SELECT f.team_id,t.name team,f.work_date date,f.demand::float,f.low::float,f.high::float,f.method,f.wape::float FROM demand_forecasts f JOIN teams t ON t.id=f.team_id WHERE run_id=%s ORDER BY team_id,work_date", (rid,))
-    hist = db.q("SELECT team_id,work_date date,demand_hours::float demand,run_id FROM workload_records WHERE (run_id='' AND work_date>=%s) OR run_id=%s ORDER BY work_date", (a - timedelta(days=21), rid))
-    rep = db.one("SELECT output FROM agent_runs WHERE run_id=%s AND agent='Workforce Forecasting' AND status='completed' ORDER BY id DESC LIMIT 1", (rid,))
-    d = rep["output"]["data"] if rep else {"teams": [], "scenarios": {}}
-    extra = {t["team_id"]: t for t in d["teams"]}
-    return {"run_id": rid, "scenarios": d["scenarios"], "teams": [
-        {"team_id": t, "team": next(f["team"] for f in fc if f["team_id"] == t), "method": next(f["method"] for f in fc if f["team_id"] == t), "wape": next(f["wape"] for f in fc if f["team_id"] == t),
-         "summary": {k: extra[t][k] for k in ("needed_shifts", "rostered_shifts", "coverage", "expected_overtime", "gap_shifts", "backtest")} if t in extra else None,
-         "history": [{"date": h["date"], "demand": h["demand"]} for h in hist if h["team_id"] == t and not h["run_id"]], "measured": [{"date": h["date"], "demand": h["demand"]} for h in hist if h["team_id"] == t and h["run_id"]],
-         "forecast": [{k: f[k] for k in ("date", "demand", "low", "high")} for f in fc if f["team_id"] == t]} for t in dict.fromkeys(f["team_id"] for f in fc)]}
+@app.post("/chat", tags=["chat"], dependencies=[Depends(throttle("chat", 20, 60))])
+def ask(b: Ask, _: User = Depends(need("manager"))):
+    return chat.answer(b.question.strip(), [m.model_dump() for m in b.earlier])
 
 
 # ---------------------------------------------------------------- runs, plans, evidence
@@ -363,7 +313,7 @@ def audit(_: User = Depends(need("manager"))):
     return db.q("SELECT id,at,actor,action,target,detail FROM audit_logs ORDER BY id DESC LIMIT 100")
 
 
-# ---------------------------------------------------------------- settings and demo
+# ---------------------------------------------------------------- settings
 @app.get("/settings", tags=["governance"])
 def get_settings(_: User = Depends(current)):
     return {"rules": db.q("SELECT key,label,value::float,unit,min_value::float,max_value::float FROM operating_rules ORDER BY key"),
@@ -378,7 +328,7 @@ class RuleIn(BaseModel):
 @app.put("/settings/rules/{key}", tags=["governance"])
 def set_rule(key: str, b: RuleIn, u: User = Depends(need("manager"))):
     with db.tx() as c:
-        seed.lock_free(c)
+        dataset.lock_free(c)
         r = c.execute("SELECT value::float v,min_value::float lo,max_value::float hi FROM operating_rules WHERE key=%s FOR UPDATE", (key,)).fetchone()
         if not r:
             raise HTTPException(404, "Rule not found")
@@ -387,23 +337,6 @@ def set_rule(key: str, b: RuleIn, u: User = Depends(need("manager"))):
         c.execute("UPDATE operating_rules SET value=%s WHERE key=%s", (b.value, key))
         db.audit(u.actor, "rule.changed", key, {"from": r["v"], "to": b.value}, c)
     return {"key": key, "value": b.value}
-
-
-@app.get("/demo", tags=["demo"])
-def demo_state(_: User = Depends(current)):
-    s = db.one("SELECT anchor_date,crisis_injected,seeded_at,mode,org_name,notes FROM demo_state")
-    run = db.one("SELECT id,status,headline,error,fault_drill,created_at FROM workflow_runs ORDER BY created_at DESC LIMIT 1")
-    return {**s, "run": run, "counts": {t: db.one(f"SELECT count(*) n FROM {t}")["n"] for t in ("employees", "teams", "departments", "tasks", "workload_records", "shift_assignments")}}
-
-
-@app.post("/demo/reset", tags=["demo"], dependencies=[Depends(throttle("reset", 10, 60))])
-def demo_reset(u: User = Depends(need("manager"))):
-    return {"reset": True, "rows": seed.reset(u.actor)}
-
-
-@app.post("/demo/crisis", tags=["demo"], dependencies=[Depends(throttle("reset", 10, 60))])
-def demo_crisis(u: User = Depends(need("manager"))):
-    return seed.inject_crisis(u.actor)
 
 
 # ---------------------------------------------------------------- upload a company
@@ -420,7 +353,8 @@ class Upload(BaseModel):
 
 class Load(Upload):
     organisation: str = Field(min_length=2, max_length=60)
-    confirmed: bool                                           # "invented data, or I may use it here"
+    keep_names: bool = False                                  # store the name column, so that attendance sheets can be matched
+    confirmed: bool                                           # "I am allowed to use this data here"
 
 
 def decode(b: Upload) -> bytes | list[tuple[str, bytes]]:
@@ -439,8 +373,10 @@ async def bad_file(_: Request, e: Exception):
 
 
 @app.get("/company/{which}.xlsx", tags=["company"])
-def company_file(which: Literal["template", "sample"], _: User = Depends(current)):
-    data = imports.template() if which == "template" else imports.sample()
+def company_file(which: Literal["template-people", "template-week", "example-people", "example-week"], _: User = Depends(current)):
+    """Empty templates, and an invented hotel as an example of filled-in files."""
+    kind, part = which.split("-")
+    data = imports.template(part) if kind == "template" else imports.sample(part=part)
     return Response(data, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", headers={"Content-Disposition": f"attachment; filename=workforce-{which}.xlsx"})
 
 
@@ -453,11 +389,38 @@ def company_preview(b: Upload, _: User = Depends(need("manager"))):
 @app.post("/company/load", tags=["company"], dependencies=[Depends(throttle("reset", 10, 60))])
 def company_load(b: Load, u: User = Depends(need("manager"))):
     if not b.confirmed:
-        raise HTTPException(422, "Confirm that this data may be used in a shared demonstration")
-    return imports.load(decode(b), b.choices, b.organisation.strip(), u.actor)
+        raise HTTPException(422, "Confirm that you are allowed to use this data here")
+    return imports.load(decode(b), b.choices, b.organisation.strip(), u.actor, b.keep_names)
 
 
-# ---------------------------------------------------------------- attendance photo
+@app.post("/company/clear", tags=["company"], dependencies=[Depends(throttle("reset", 10, 60))])
+def company_clear(u: User = Depends(need("manager"))):
+    dataset.clear(u.actor)
+    return {"cleared": True}
+
+
+# ---------------------------------------------------------------- daily attendance
+class DayFile(BaseModel):
+    files: list[OneFile] = Field(min_length=1, max_length=10)
+    calendar_date: date
+
+
+@app.get("/attendance/sheet.xlsx", tags=["attendance"])
+def attendance_sheet(day: date, _: User = Depends(need("manager"))):
+    return Response(attendance.blank_sheet(day), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", headers={"Content-Disposition": "attachment; filename=attendance.xlsx"})
+
+
+@app.post("/attendance/file", tags=["attendance"], dependencies=[Depends(throttle("preview", 40, 60))])
+def attendance_file(b: DayFile, _: User = Depends(need("manager"))):
+    """Read an Excel or CSV attendance list. Nothing is stored."""
+    return attendance.read_file(decode(Upload(files=b.files)), b.calendar_date)
+
+
+@app.post("/attendance/rows", tags=["attendance"])
+def attendance_rows(b: attendance.Rows, u: User = Depends(need("manager"))):
+    return attendance.save_rows(b, u.actor)
+
+
 class Photo(BaseModel):
     image: str = Field(max_length=5_600_000)                # base64, about 4 MB
     team_id: int

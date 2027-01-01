@@ -7,7 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 from openpyxl import Workbook, load_workbook
 
-from app import aliases as A, db, imports, llm, main
+from app import aliases as A, dataset, db, imports, llm, main
 from .conftest import decide, status
 
 EMP, WORK = A.KINDS["employees"]["fields"], A.KINDS["workload"]["fields"]
@@ -63,7 +63,7 @@ def test_sample_hotel_is_recognised_without_help():
 def test_template_headings_are_all_known():
     p = imports.preview(imports.template())
     used = [s for s in p["sheets"] if s["kind"]]
-    assert len(used) == len(A.KINDS) and all(c["how"] == "known" for s in used for c in s["columns"])
+    assert len(used) == len(A.KINDS) and all(c["how"] in ("known", "personal") for s in used for c in s["columns"])
     assert p["errors"] and not p["ready"]                                # one example row is not a company
 
 
@@ -78,15 +78,19 @@ def test_agents_work_on_the_uploaded_company(hotel, runner):
     assert db.one("SELECT headline h FROM workflow_runs WHERE id=%s", (rid,))["h"].startswith("Front Desk is short")
     decide(runner, db.one("SELECT * FROM approval_requests WHERE run_id=%s", (rid,)))
     out = db.one("SELECT * FROM learning_outcomes WHERE run_id=%s", (rid,))
-    assert status(rid) == "COMPLETED" and out["measured"]["coverage_affected"] > out["no_change"]["coverage_affected"]
-    assert out["measured"]["demand_hours"] != out["predicted"]["demand_hours"]
+    assert status(rid) == "COMPLETED" and out["predicted"]["coverage_affected"] > out["no_change"]["coverage_affected"] and out["measured"] is None
+    plans = {p["kind"]: p["metrics"]["added_cost"] for p in db.q("SELECT kind,metrics FROM workforce_plans WHERE run_id=%s AND status IN ('valid','executed','approved','superseded')", (rid,))}
+    assert db.one("SELECT metrics m FROM workforce_plans WHERE recommended")["m"]["added_cost"] == min(plans.values())       # cost decides
 
 
-def test_no_personal_data_or_staff_numbers_are_stored(hotel):
+def test_no_names_or_phone_numbers_are_stored_unless_asked(hotel):
     cols = db.q("SELECT table_name t, column_name c FROM information_schema.columns WHERE table_schema='wfi' AND data_type IN ('text','jsonb') AND table_name NOT LIKE 'checkpoint%%'")
     for x in cols:
-        assert not db.q(f"SELECT 1 FROM {x['t']} WHERE {x['c']}::text ~ 'MV-1[0-9]{{3}}|Example[0-9]|0500000' LIMIT 1"), x
-    assert hotel["codes"][0]["your_id"].startswith("MV-") and hotel["codes"][0]["code"] == "EMP-001"
+        assert not db.q(f"SELECT 1 FROM {x['t']} WHERE {x['c']}::text ~ 'Example[0-9]|0500000' LIMIT 1"), x
+    imports.load(imports.sample(), None, "Hotel", "test", keep_names=True)
+    assert db.one("SELECT code,display_name n FROM employees ORDER BY id LIMIT 1") == {"code": "MV-1001", "n": "Aisha Example1"}
+    for x in cols:
+        assert not db.q(f"SELECT 1 FROM {x['t']} WHERE {x['c']}::text ~ '0500000' LIMIT 1"), x
 
 
 def test_daily_shift_shares_add_up(hotel):
@@ -127,13 +131,16 @@ def test_ai_may_only_pick_a_field_whose_contents_fit(calm, monkeypatch):
 
 
 def test_problems_are_explained(calm):
+    dataset.clear("test")
     def no_next_week(wb):
         ws = wb["Duty Roster"]
         for row in ws.iter_rows(min_row=2):
             row[1].value = "01/01/2020"
-    assert any("no shifts are listed for that week" in e for e in imports.preview(edited(no_next_week))["errors"])
+    assert any("Add shifts for that week" in e for e in imports.preview(edited(no_next_week))["errors"])
     assert any("needs at least 35" in e for e in imports.preview(edited(lambda wb: wb["Daily Load"].delete_rows(2, 40)))["errors"])
-    assert any("No sheet for 'Shifts'" in e for e in imports.preview(edited(lambda wb: wb.remove(wb["Duty Roster"])))["errors"])
+    p = imports.preview(edited(lambda wb: wb.remove(wb["Duty Roster"])))
+    assert p["ready"] and p["summary"]["still_needed"] == ["Shifts"]
+    assert "Start with the list of employees" in " ".join(imports.preview(imports.sample(part="week"))["errors"])
     for junk in (b"hello", b"PK\x03\x04broken"):
         with pytest.raises(imports.BadFile):
             imports.preview(junk)
@@ -155,15 +162,17 @@ def test_upload_api(calm, runner, monkeypatch):
     c = TestClient(main.app)
     head = lambda r: {"Authorization": "Bearer " + c.post("/auth/sign-in", json={"role": r}).json()["token"]}
     m, v = head("manager"), head("viewer")
-    f = base64.b64encode(c.get("/company/sample.xlsx", headers=m).content).decode()
+    f, g = (base64.b64encode(c.get(f"/company/example-{x}.xlsx", headers=m).content).decode() for x in ("people", "week"))
+    assert c.post("/company/clear", json={}, headers=m).status_code == 200 and c.get("/state", headers=m).json()["stage"] == "empty"
+    assert c.get("/forecast", headers=m).status_code == 409 and c.post("/runs", json={}, headers=m).status_code == 409
     assert c.post("/company/preview", json={"file": f}, headers=v).status_code == 403
-    assert c.post("/company/preview", json={"file": f}, headers=m).json()["ready"]
     body = {"file": f, "organisation": "Marina View Hotel"}
     assert c.post("/company/load", json={**body, "confirmed": False}, headers=m).status_code == 422
-    assert c.post("/company/load", json={**body, "confirmed": True}, headers=m).status_code == 200
-    for p in ("/overview", "/workforce", "/shifts", "/departments", "/skills", "/workload", "/forecast", "/graph", "/settings", "/demo"):
+    r = c.post("/company/load", json={**body, "confirmed": True, "keep_names": True}, headers=m).json()
+    assert r["still_needed"] == ["Shifts", "Daily work"] and c.get("/state", headers=m).json()["stage"] == "setup"
+    assert "people are set up" in c.get("/forecast", headers=m).json()["detail"] and c.post("/runs", json={}, headers=m).status_code == 409
+    assert c.post("/company/load", json={**body, "file": g, "confirmed": True, "keep_names": True}, headers=m).json()["ready"]
+    for p in ("/state", "/forecast", "/roster", "/graph", "/settings", "/attendance"):
         assert c.get(p, headers=m).status_code == 200, p
-    assert c.get("/overview", headers=m).json()["organisation"] == "Marina View Hotel"
-    assert c.post("/demo/crisis", json={}, headers=m).status_code == 409
+    assert c.get("/state", headers=m).json()["organisation"] == "Marina View Hotel"
     assert c.post("/company/preview", json={"file": "not base64!"}, headers=m).status_code == 422
-    assert c.post("/demo/reset", json={}, headers=m).status_code == 200 and c.get("/demo", headers=m).json()["mode"] == "demo"

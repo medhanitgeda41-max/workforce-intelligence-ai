@@ -23,8 +23,8 @@ def test_every_page_endpoint_answers(client, waiting):
     h = head(client, "manager")
     plan = waiting[1]["recommended_plan_id"]
     ev = db.one("SELECT id FROM evidence_records LIMIT 1")["id"]
-    for p in ("/overview", "/workforce", "/shifts", "/departments", "/skills", "/workload", "/forecast", "/runs", f"/runs/{waiting[0]}", f"/plans/{plan}", "/approvals", "/evidence", f"/evidence/{ev}", "/graph", "/graph/status",
-              "/executions", "/audit", "/settings", "/demo", "/health", "/health/ready"):
+    for p in ("/state", "/forecast", "/roster", f"/roster?plan_id={plan}", "/attendance", "/runs", f"/runs/{waiting[0]}", f"/plans/{plan}", "/approvals", "/evidence", f"/evidence/{ev}", "/graph", "/graph/status",
+              "/executions", "/audit", "/settings", "/health", "/health/ready"):
         assert client.get(p, headers=h).status_code == 200, p
     for e in db.q("SELECT DISTINCT ON (source_table) id FROM evidence_records"):
         assert client.get(f"/evidence/{e['id']}", headers=h).json()["source_records"]
@@ -33,13 +33,13 @@ def test_every_page_endpoint_answers(client, waiting):
 def test_roles(client, waiting):
     rid, req = waiting
     url, body = f"/approvals/{req['id']}/decision", {"decision": "approve", "plan_id": req["recommended_plan_id"]}
-    assert client.get("/overview").status_code == 401 and client.post(url, json=body).status_code == 401
-    assert client.get("/overview", headers={"Authorization": "Bearer nonsense"}).status_code == 401
+    assert client.get("/forecast").status_code == 401 and client.post(url, json=body).status_code == 401
+    assert client.get("/forecast", headers={"Authorization": "Bearer nonsense"}).status_code == 401
     viewer = head(client, "viewer")
-    for m, p, b in (("post", url, body), ("post", "/runs", {}), ("post", "/demo/reset", {}), ("post", "/demo/crisis", {})):
+    for m, p, b in (("post", url, body), ("post", "/runs", {}), ("post", "/company/clear", {}), ("post", "/chat", {"question": "hi"})):
         assert getattr(client, m)(p, json=b, headers=viewer).status_code == 403
     assert client.get("/audit", headers=viewer).status_code == 403
-    assert "name" not in client.get("/workforce", headers=viewer).json()["employees"][0]
+    assert all(p["name"] == p["code"] for p in client.get("/roster", headers=viewer).json()["people"])
     assert "name" not in client.get(f"/plans/{req['recommended_plan_id']}", headers=viewer).json()["changes"][0]
     assert client.post("/auth/sign-in", json={"role": "admin", "code": "wrong"}).status_code == 401
     assert client.put("/settings/rules/max_ot_day", json={"value": 1}, headers=viewer).status_code == 403

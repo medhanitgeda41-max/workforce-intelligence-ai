@@ -32,7 +32,7 @@ def solved(c, kind="balanced", limits=None):
     return r["actions"], v
 
 
-def test_dataset_size(calm):
+def test_test_company_size(calm):
     n = lambda t: db.one(f"SELECT count(*) n FROM {t}")["n"]
     assert n("employees") >= 120 and n("departments") == 6 and n("teams") == 12 and n("tasks") >= 300
     assert all(n(t) for t in ("overtime_records", "absence_records", "productivity_records", "staffing_requirements", "availability"))

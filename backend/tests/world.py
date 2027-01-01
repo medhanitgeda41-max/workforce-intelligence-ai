@@ -1,12 +1,8 @@
-"""The fictional organisation and its hidden demand process (simulation only).
-
-The agents never import this module. They only see database records. `actual_demand`
-is the simulator's ground truth for the week after a plan is executed, which is why
-the forecast can genuinely be wrong.
-"""
+"""The fictional organisation used by the automatic tests."""
 from datetime import date
-import zlib
 import numpy as np
+
+from app.engine.metrics import PRODUCTIVE_SHARE as P, START_HOUR
 
 ORG = "Dubai Operations Group"
 DEPARTMENTS = [
@@ -42,11 +38,9 @@ PROJECTS = [(1, "PRJ-ONB", "Customer Onboarding Wave", 1), (2, "PRJ-SLA", "Servi
             (3, "PRJ-RTE", "Route Refresh", 2), (4, "PRJ-PMT", "Preventive Maintenance", 3),
             (5, "PRJ-ARC", "Records Digitisation", 4), (6, "PRJ-NET", "Network Upgrade", 5),
             (7, "PRJ-INV", "Invoice Clean-up", 6)]
-START_HOUR = {"Morning": 7, "Afternoon": 14, "Night": 22}
 WEEKDAY = np.array([1.07, 1.04, 1.0, .99, .97, .95, .98])
 HISTORY_DAYS, SURGE_DAYS = 84, 10
 SURGE = {1: 1.42, 2: 1.26, 7: .62, 8: .68}       # crisis multipliers by team id
-P = 0.8125                                        # productive share of a paid hour
 
 
 def base_demand(team) -> float:
@@ -68,23 +62,3 @@ def surge_factor(team_id: int, days_before_anchor: int, crisis: bool) -> float:
         return 1.0
     ramp = min(1.0, (SURGE_DAYS - days_before_anchor + 1) / 4)
     return 1 + (SURGE[team_id] - 1) * ramp
-
-
-def actual_demand(team, days: list[date], crisis: bool, run_id: str) -> list[float]:
-    rng = np.random.default_rng(zlib.crc32(f"{run_id}:{team[0]}".encode()))
-    level = rng.normal(1.0, .03)
-    return [day_demand(team, d, rng, surge_factor(team[0], 0, crisis) * level) for d in days]
-
-
-def continued_demand(last_week: list[float], team_id: int, run_id: str) -> list[float]:
-    """For an uploaded company the simulator has no hidden process, so it continues last week's
-    demand with its own random level and daily noise. The forecast never sees these figures."""
-    rng = np.random.default_rng(zlib.crc32(f"{run_id}:{team_id}".encode()))
-    level = rng.normal(1.0, .05)
-    return [float(max(0, d * level * rng.normal(1, .06))) for d in last_week]
-
-
-def actual_absences(employee_ids: list[int], run_id: str) -> list[tuple[int, int]]:
-    """(employee, day index) pairs who unexpectedly miss a shift: about 1% of person-days."""
-    rng = np.random.default_rng(zlib.crc32(f"{run_id}:absence".encode()))
-    return [(e, d) for e in sorted(employee_ids) for d in range(7) if rng.random() < .01]

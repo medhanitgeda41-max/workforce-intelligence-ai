@@ -1,4 +1,5 @@
 "use client";
+import Link from "next/link";
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { STATUS, api, day, isActive, useApi, type Any } from "@/lib/api";
 
@@ -20,6 +21,10 @@ export function Loading({ error, retry }: { error?: string | null; retry?: () =>
 }
 export function Empty({ children, action }: { children: ReactNode; action?: ReactNode }) {
   return <div className="sheet py-10 text-center"><p className="mx-auto max-w-[55ch]">{children}</p>{action && <div className="mt-4">{action}</div>}</div>;
+}
+/** Shown on a page that needs data which is not there yet. */
+export function Needs({ stage, still }: { stage?: string; still?: string }) {
+  return <Empty action={<Link className="btn btn-main" href="/">Go to Company</Link>}>{stage === "setup" ? "Your people are set up. Now add the shifts and the daily work, then this page fills itself." : still ?? "Upload your company first. This page then works on your own data."}</Empty>;
 }
 const TONES = { good: "bg-pegwash text-[#00594c]", warn: "bg-shortwash text-[#8a4300]", bad: "bg-badwash text-bad", plain: "bg-wash text-soft", blue: "bg-[#e8effb] text-[#28509a]" };
 export function Tag({ tone = "plain", children }: { tone?: keyof typeof TONES; children: ReactNode }) {
@@ -63,11 +68,10 @@ export function EvidenceProvider({ children }: { children: ReactNode }) {
           <dt className="text-soft">Collected by</dt><dd>{e.agent} agent, {new Date(e.created_at).toLocaleString("en-GB")}</dd>
           <dt className="text-soft">Reliability</dt><dd><Tag tone={e.reliability === "high" ? "good" : "warn"}>{e.reliability}</Tag></dd>
         </dl>
-        <h3 className="mt-6">Source records in PostgreSQL{e.source_record_ids.length > 50 ? " (first 50)" : ""}</h3>
+        <h3 className="mt-6">The records behind it{e.source_record_ids.length > 50 ? " (first 50)" : ""}</h3>
         <Scroll max="300px"><table className="grid-table mt-1"><thead><tr>{Object.keys(e.source_records[0] ?? {}).map(k => <th key={k}>{k.replaceAll("_", " ")}</th>)}</tr></thead>
           <tbody>{e.source_records.map((r: Any) => <tr key={r.id}>{Object.entries(r).map(([k, v]) => <td key={k}>{cell(v)}</td>)}</tr>)}</tbody></table></Scroll>
-        <p className="mt-3 text-[13px] text-soft">Synthetic data. Graph links read from {e.links.backend}.</p>
-      </>}
+              </>}
     </dialog></Ctx.Provider>;
 }
 
