@@ -9,6 +9,7 @@ real numbers cannot be combined into a false comparison.
 import json
 import logging
 import re
+import time
 
 from .config import settings
 
@@ -96,6 +97,22 @@ def _call(prompt: str) -> dict:
     if not m:
         raise ValueError("no JSON object in the reply")
     return json.loads(m.group(0))
+
+
+def call_patiently(prompt: str, longest: float = 12) -> dict:
+    """For a person who is waiting: when the provider's per-minute limit is hit, wait as long as it asks and try once more."""
+    import httpx
+    try:
+        return _call(prompt)
+    except httpx.HTTPStatusError as e:
+        try:
+            wait = float(e.response.headers.get("retry-after", "x"))
+        except ValueError:
+            raise e from None
+        if e.response.status_code != 429 or wait > longest:
+            raise
+        time.sleep(wait + .3)
+        return _call(prompt)
 
 
 NUM = re.compile(r"\d[\d,]*(?:\.\d+)?")

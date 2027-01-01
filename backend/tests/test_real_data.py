@@ -174,3 +174,23 @@ def test_chat_drops_invented_or_swapped_numbers(hotel, monkeypatch):
     assert chat.answer("What about Front Desk and Kitchen?", [])["mode"] == "facts"
     say("You will save AED 98765.")
     assert "98765" not in chat.answer("What about Front Desk?", [])["text"]
+
+
+def test_chat_follows_the_topic_in_english_and_arabic(hotel):
+    before = [{"role": "user", "text": "Who works in the kitchen?"}, {"role": "assistant", "text": "..."}]
+    assert any("the daily error was" in f for f in chat.answer("ما مدى دقة التوقعات؟", before)["facts"])           # its own topic
+    assert not any("The people in Kitchen" in f for f in chat.answer("How accurate is the forecast?", before)["facts"])
+    assert any("The people in Kitchen" in f for f in chat.answer("and the concierge?", before)["facts"])              # a follow-up
+
+
+def test_chat_waits_once_for_the_free_limit(monkeypatch):
+    import httpx
+    calls = []
+    def call(p):
+        calls.append(p)
+        if len(calls) == 1:
+            raise httpx.HTTPStatusError("busy", request=httpx.Request("POST", "http://x"), response=httpx.Response(429, headers={"retry-after": "2"}))
+        return {"text": "ok"}
+    monkeypatch.setattr(llm, "_call", call)
+    monkeypatch.setattr(llm.time, "sleep", lambda s: calls.append(s))
+    assert llm.call_patiently("hi") == {"text": "ok"} and calls == ["hi", 2.3, "hi"]
