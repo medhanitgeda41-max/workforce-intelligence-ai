@@ -1,55 +1,48 @@
 import os
-os.environ["DATABASE_URL"] = os.environ.get("TEST_DATABASE_URL", "postgresql://wfi:wfi@localhost:5432/wfi_test")
-os.environ["ADMIN_ACCESS_CODE"] = "test-admin-code"
-for k in ("LLM_PROVIDER", "LLM_API_KEY"):
+
+os.environ["DATABASE_URL"] = os.environ.get("TEST_DATABASE_URL", "sqlite:////tmp/workforce_test.db")
+os.environ["JWT_SECRET"] = "test-secret-test-secret-test-secret"
+for k in ("OPENAI_API_KEY", "LLM_API_KEY", "NEO4J_URI"):
     os.environ[k] = ""
-from datetime import date
-
-import pytest
-
-from app import db, graph_store
-from app.workflow import Runner
-from . import synthetic
-
 if "test" not in os.environ["DATABASE_URL"]:
     raise SystemExit("Refusing to run: the test database name must contain 'test'")
-ANCHOR = date(2027, 1, 4)
+
+import itertools
+import secrets
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app import agents, auth, db
+from app.main import app
+
+mail = (f"admin{i}-{secrets.token_hex(3)}@example.com" for i in itertools.count())
+PASSWORD = secrets.token_urlsafe(12)
 
 
 @pytest.fixture(scope="session", autouse=True)
-def schema():
-    db.migrate()
-    yield
-    db.close()
+def tables():
+    db.Base.metadata.drop_all(db.engine) if db.LITE else None
+    db.init_db()
 
 
-@pytest.fixture(scope="session")
-def runner(schema):
-    return Runner()
-
-
-@pytest.fixture
-def calm(schema):
-    db.q("UPDATE workflow_runs SET status='FAILED'")
-    synthetic.reset("test", ANCHOR)
+@pytest.fixture(autouse=True)
+def straight(monkeypatch):
+    """Agents run in the same thread, and limits start at zero."""
+    auth._hits.clear()
+    monkeypatch.setattr(agents, "start", agents.run)
 
 
 @pytest.fixture
-def crisis(calm):
-    synthetic.inject_crisis("test")
+def new():
+    def make(company="Test Hotel"):
+        c = TestClient(app)
+        c.email = next(mail)
+        assert c.post("/api/signup", json={"company": company, "name": "Test Admin", "email": c.email, "password": PASSWORD}).status_code == 200
+        return c
+    return make
 
 
 @pytest.fixture
-def waiting(crisis, runner):
-    """A run that has reached the manager."""
-    rid = runner.start("test", background=False)
-    return rid, db.one("SELECT * FROM approval_requests WHERE run_id=%s", (rid,))
-
-
-def decide(runner, req, decision="approve", **kw):
-    kw.setdefault("plan_id", req["recommended_plan_id"] if decision == "approve" else None)
-    return runner.decide(background=False, request_id=req["id"], decision=decision, decided_by="manager:test", role="manager", **kw)
-
-
-def status(rid):
-    return db.one("SELECT status FROM workflow_runs WHERE id=%s", (rid,))["status"]
+def client(new):
+    return new()

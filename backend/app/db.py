@@ -1,121 +1,205 @@
-"""PostgreSQL access. All objects live in the private schema `wfi`."""
-import logging
-import time
-from contextlib import contextmanager
-from datetime import date, datetime
-from decimal import Decimal
-from pathlib import Path
+"""Tables. On Render they live in Supabase PostgreSQL; on a laptop SQLite is enough.
 
-from psycopg.rows import dict_row
-from psycopg.types.json import Jsonb, set_json_dumps
-from psycopg_pool import ConnectionPool
-import json
+Every row belongs to one organisation, and every account belongs to one organisation,
+so companies never see each other's data. The database starts empty: nothing is seeded.
+"""
+import os
+import re
+from datetime import date, datetime, timedelta, timezone
+from urllib.parse import quote
 
-from .config import settings
-
-log = logging.getLogger("wfi.db")
-SCHEMA = "wfi"
-MIGRATIONS = Path(__file__).resolve().parent.parent / "migrations"
-_pool: ConnectionPool | None = None
+from sqlalchemy import Boolean, Date, DateTime, Float, ForeignKey, Integer, MetaData, String, Text, UniqueConstraint, create_engine, delete, event, text
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 
-def jsonable(v):
-    if isinstance(v, Decimal):
-        return float(v)
-    if isinstance(v, (date, datetime)):
-        return v.isoformat()
-    if isinstance(v, dict):
-        return {str(k): jsonable(x) for k, x in v.items()}
-    if isinstance(v, (list, tuple, set)):
-        return [jsonable(x) for x in v]
-    if hasattr(v, "item") and not isinstance(v, (str, bytes)):   # numpy scalar
-        return v.item()
-    return v
+def database_url() -> str:
+    """Accept the address as copied from Supabase, also with symbols in the password."""
+    url = os.getenv("DATABASE_URL", "sqlite:///./workforce.db").strip().strip("'\"")
+    m = re.fullmatch(r"postgres(?:ql)?(?:\+\w+)?://([^:/@]+):(.*)@([^@]+)", url, re.S)
+    if not m:
+        return url
+    user, password, rest = m.groups()
+    if not re.fullmatch(r"(?:[A-Za-z0-9._~!$&'()*+,;=-]|%[0-9A-Fa-f]{2})*", password):
+        password = quote(password, safe="")
+    return f"postgresql+psycopg://{user}:{password}@{rest}"
 
 
-set_json_dumps(lambda o: json.dumps(jsonable(o)))
-J = Jsonb
+URL = database_url()
+LITE = URL.startswith("sqlite")
+if LITE and os.getenv("RENDER"):
+    raise RuntimeError("DATABASE_URL is missing: accounts and data would be lost at every restart")
+SCHEMA = None if LITE else "workforce"            # a private schema: Supabase does not publish it through its public API
+engine = create_engine(URL, connect_args={"check_same_thread": False} if LITE else {}, pool_pre_ping=True, **({} if LITE else {"pool_size": 5, "max_overflow": 3, "pool_recycle": 600}))
+SessionLocal = sessionmaker(bind=engine, autoflush=True, expire_on_commit=False)
+if LITE:
+    event.listen(engine, "connect", lambda c, _: c.execute("PRAGMA foreign_keys=ON"))
 
 
-def _configure(conn):
-    conn.execute(f"SET search_path TO {SCHEMA}")
+def now():
+    return datetime.now(timezone.utc)
 
 
-def pool() -> ConnectionPool:
-    global _pool
-    if _pool is None:
-        _pool = ConnectionPool(
-            settings().database_url, min_size=1, max_size=settings().db_pool_size,
-            # prepare_threshold=None keeps us compatible with Supabase's pooler.
-            kwargs={"autocommit": True, "row_factory": dict_row, "prepare_threshold": None,
-                    "connect_timeout": 15},
-            configure=_configure, check=ConnectionPool.check_connection, open=True, timeout=30,
-            reconnect_timeout=30)
-    return _pool
+class Base(DeclarativeBase):
+    metadata = MetaData(schema=SCHEMA)
 
 
-def close():
-    global _pool
-    if _pool:
-        _pool.close()
-        _pool = None
+def org_column():
+    return mapped_column(ForeignKey("organisations.id" if LITE else f"{SCHEMA}.organisations.id", ondelete="CASCADE"), index=True)
 
 
-@contextmanager
-def tx():
-    """One transaction: everything commits, or nothing does."""
-    with pool().connection() as conn, conn.transaction():
-        yield conn
+def ref(table: str, **kw):
+    return mapped_column(ForeignKey(f"{table}.id" if LITE else f"{SCHEMA}.{table}.id", ondelete="CASCADE"), **kw)
 
 
-def q(sql: str, params=None, conn=None) -> list[dict]:
-    if conn is not None:
-        cur = conn.execute(sql, params)
-        return cur.fetchall() if cur.description else []
-    with pool().connection() as c:
-        cur = c.execute(sql, params)
-        return cur.fetchall() if cur.description else []
+class Organisation(Base):
+    __tablename__ = "organisations"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(80))
+    is_demo: Mapped[bool] = mapped_column(Boolean, default=False)
+    max_week_hours: Mapped[float] = mapped_column(Float, default=48)
+    overtime_rate: Mapped[float] = mapped_column(Float, default=1.25)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
-def one(sql: str, params=None, conn=None) -> dict | None:
-    rows = q(sql, params, conn)
-    return rows[0] if rows else None
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    org_id: Mapped[int] = org_column()
+    name: Mapped[str] = mapped_column(String(80))
+    email: Mapped[str | None] = mapped_column(String(200), unique=True)
+    password_hash: Mapped[str] = mapped_column(String(200), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
-def audit(actor: str, action: str, target: str | None = None, detail: dict | None = None, conn=None):
-    q("INSERT INTO audit_logs(actor,action,target,detail) VALUES (%s,%s,%s,%s)",
-      (actor, action, target, J(detail or {})), conn)
+class Employee(Base):
+    __tablename__ = "employees"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    org_id: Mapped[int] = org_column()
+    number: Mapped[str] = mapped_column(String(40), default="")
+    name: Mapped[str] = mapped_column(String(100))
+    department: Mapped[str] = mapped_column(String(80))
+    team: Mapped[str] = mapped_column(String(80), default="")
+    role: Mapped[str] = mapped_column(String(80), default="")
+    skills: Mapped[str] = mapped_column(Text, default="")
+    also: Mapped[str] = mapped_column(Text, default="")           # other departments this person can work in
+    available_hours: Mapped[float] = mapped_column(Float, default=40)
+    assigned_hours: Mapped[float] = mapped_column(Float, default=0)
+    hourly_cost: Mapped[float | None] = mapped_column(Float)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
 
 
-def first_connection(wait_seconds: float = 20, attempts: int = 18):
-    """Connect at start-up. After a password change, Supabase's pooler can refuse everyone for two
-    minutes because the previous copy of the app kept using the old password; wait that out.
-    A password that is really wrong fails at once, so we do not cause the block ourselves."""
-    import psycopg
-    for n in range(attempts):
-        try:
-            return psycopg.connect(settings().database_url, prepare_threshold=None, connect_timeout=15)
-        except psycopg.OperationalError as e:
-            text = str(e)
-            if "password authentication failed" in text and "ECIRCUITBREAKER" not in text:
-                raise RuntimeError("The database rejected the password in DATABASE_URL") from None
-            if "ECIRCUITBREAKER" not in text or n == attempts - 1:
-                raise
-            log.warning("database logins are paused after earlier failures; trying again in %.0f s", wait_seconds)
-            time.sleep(wait_seconds)
+class Task(Base):
+    __tablename__ = "tasks"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    org_id: Mapped[int] = org_column()
+    title: Mapped[str] = mapped_column(String(160))
+    department: Mapped[str] = mapped_column(String(80))
+    required_skill: Mapped[str] = mapped_column(String(80), default="")
+    hours_required: Mapped[float] = mapped_column(Float)
+    hours_completed: Mapped[float] = mapped_column(Float, default=0)
+    priority: Mapped[str] = mapped_column(String(20), default="medium")
+    status: Mapped[str] = mapped_column(String(30), default="open")
 
 
-def migrate():
-    """Apply every migration file once, in order."""
-    with first_connection() as conn:
-        conn.execute("SELECT pg_advisory_xact_lock(724001)")
-        conn.execute(f"CREATE SCHEMA IF NOT EXISTS {SCHEMA}")
-        conn.execute(f"SET search_path TO {SCHEMA}")
-        conn.execute("CREATE TABLE IF NOT EXISTS schema_migrations("
-                     "name text PRIMARY KEY, applied_at timestamptz DEFAULT now())")
-        done = {r[0] for r in conn.execute("SELECT name FROM schema_migrations")}
-        for f in sorted(MIGRATIONS.glob("*.sql")):
-            if f.name not in done:
-                log.info("applying migration %s", f.name)
-                conn.execute(f.read_text())
-                conn.execute("INSERT INTO schema_migrations(name) VALUES (%s)", (f.name,))
+class WorkDay(Base):
+    """Hours of work a department really had on one day. The forecast is made from these."""
+    __tablename__ = "work_days"
+    __table_args__ = (UniqueConstraint("org_id", "department", "day"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    org_id: Mapped[int] = org_column()
+    department: Mapped[str] = mapped_column(String(80))
+    day: Mapped[date] = mapped_column(Date)
+    hours: Mapped[float] = mapped_column(Float)
+
+
+class Attendance(Base):
+    __tablename__ = "attendance"
+    __table_args__ = (UniqueConstraint("employee_id", "day"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    org_id: Mapped[int] = org_column()
+    employee_id: Mapped[int] = ref("employees")
+    day: Mapped[date] = mapped_column(Date, index=True)
+    status: Mapped[str] = mapped_column(String(10))               # present, late, absent, leave
+
+
+class Run(Base):
+    __tablename__ = "runs"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    org_id: Mapped[int] = org_column()
+    status: Mapped[str] = mapped_column(String(40), default="working")
+    note: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class Plan(Base):
+    __tablename__ = "plans"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    org_id: Mapped[int] = org_column()
+    run_id: Mapped[int] = ref("runs")
+    title: Mapped[str] = mapped_column(String(160))
+    summary: Mapped[str] = mapped_column(Text)
+    payload: Mapped[str] = mapped_column(Text)                    # the real allocations, as JSON
+    week_start: Mapped[date] = mapped_column(Date)
+    recommended: Mapped[bool] = mapped_column(Boolean, default=False)
+    status: Mapped[str] = mapped_column(String(30), default="proposed")   # proposed, approved, rejected, executed, replaced
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class Approval(Base):
+    __tablename__ = "approvals"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    org_id: Mapped[int] = org_column()
+    plan_id: Mapped[int] = ref("plans")
+    user_id: Mapped[int] = ref("users")
+    decision: Mapped[str] = mapped_column(String(30))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class Assignment(Base):
+    """One person, one day, one piece of work. Only the execution agent writes these."""
+    __tablename__ = "assignments"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    org_id: Mapped[int] = org_column()
+    plan_id: Mapped[int] = ref("plans")
+    employee_id: Mapped[int] = ref("employees")
+    task_id: Mapped[int | None] = ref("tasks", nullable=True)
+    department: Mapped[str] = mapped_column(String(80))           # where the work is, not where the person belongs
+    day: Mapped[date] = mapped_column(Date)
+    hours: Mapped[float] = mapped_column(Float)
+    overtime: Mapped[bool] = mapped_column(Boolean, default=False)
+    week_start: Mapped[date] = mapped_column(Date, index=True)
+
+
+class Event(Base):
+    __tablename__ = "events"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    org_id: Mapped[int] = org_column()
+    run_id: Mapped[int] = ref("runs", index=True)
+    agent: Mapped[str] = mapped_column(String(60))
+    status: Mapped[str] = mapped_column(String(30))
+    message: Mapped[str] = mapped_column(Text)
+    evidence: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+DATA = (Event, Assignment, Approval, Plan, Run, Attendance, WorkDay, Task, Employee)
+DEMO_DAYS = 7
+
+
+def init_db():
+    if SCHEMA:
+        with engine.begin() as c:
+            c.execute(text(f"CREATE SCHEMA IF NOT EXISTS {SCHEMA}"))
+    Base.metadata.create_all(engine)
+    with SessionLocal.begin() as db:                # a run cannot survive a restart of the server
+        for r in db.query(Run).filter(Run.status == "working"):
+            r.status, r.note = "stopped", "The server restarted. Start the agents again."
+
+
+def clear_data(db, org_id: int):
+    for t in DATA:
+        db.execute(delete(t).where(t.org_id == org_id))
+
+
+def remove_old_demos(db):
+    db.execute(delete(Organisation).where(Organisation.is_demo, Organisation.created_at < now() - timedelta(days=DEMO_DAYS)))

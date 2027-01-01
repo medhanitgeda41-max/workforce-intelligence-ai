@@ -1,74 +1,54 @@
 """Recognises what a company calls things.
 
-A heading is matched in five steps, from certain to uncertain:
+A heading is matched in four steps, from certain to uncertain:
   1. known     the heading is in the built-in list (English and Arabic)
-  2. remembered a person corrected this heading before
-  3. similar   the words are close enough (typos, abbreviations, word order)
-  4. ai        a language model picks from the allowed fields (headings only, never the data)
-  5. none      left for the person to choose
+  2. similar   the words are close enough (typos, abbreviations, word order)
+  3. ai        a language model picks from the allowed fields (headings only, never the data)
+  4. none      left for the person to choose
 The values in the column must also make sense: a "date" column has to contain dates.
 """
 from __future__ import annotations
 import re
 import unicodedata
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from difflib import SequenceMatcher
 from functools import lru_cache
 
 F = lambda label, need, typ, *names: {"label": label, "required": need, "type": typ, "aliases": names}
-EMP_ID = F("Employee ID", True, "id", "employee id", "employee number", "employee code", "staff id", "staff number", "staff code", "worker id", "worker number", "personnel number", "payroll number",
-           "badge number", "badge id", "badge", "file number", "associate id", "team member id", "colleague id", "crew id", "user id", "person id", "id", "employee", "staff",
-           "رقم الموظف", "الرقم الوظيفي", "كود الموظف", "رقم العامل")
-TEAM = F("Team", True, "text", "team", "team name", "section", "unit", "crew", "crew name", "group", "work group", "squad", "cost centre", "sub department", "work area", "outlet", "ward", "desk", "الفريق", "القسم الفرعي", "الوحدة", "المجموعة")
-DATE = lambda *n: F("Date", True, "date", "date", "day", "work date", "working date", "calendar date", *n, "التاريخ", "اليوم")
+NUMBER = F("Employee ID", False, "id", "employee id", "employee number", "employee code", "staff id", "staff number", "staff code", "worker id", "worker number", "personnel number", "payroll number",
+           "badge number", "badge id", "badge", "file number", "associate id", "team member id", "colleague id", "crew id", "user id", "person id", "id", "رقم الموظف", "الرقم الوظيفي", "كود الموظف", "رقم العامل")
+NAME = F("Name", False, "text", "name", "full name", "employee name", "staff name", "worker name", "employee", "staff", "person", "colleague", "الاسم", "اسم الموظف", "اسم العامل")
+DEPARTMENT = F("Department", True, "text", "department", "department name", "division", "business unit", "function", "directorate", "branch", "area", "section", "unit", "outlet", "ward", "cost centre", "القسم", "الإدارة", "الادارة", "الوحدة")
+TEAM = F("Team", False, "text", "team", "team name", "crew", "crew name", "group", "work group", "squad", "sub department", "desk", "الفريق", "القسم الفرعي", "المجموعة")
+ROLE = F("Job role", False, "text", "job role", "role", "job title", "title", "position", "designation", "occupation", "job", "المسمى الوظيفي", "الوظيفة", "المنصب")
+DATE = F("Date", True, "date", "date", "day", "work date", "working date", "calendar date", "activity date", "report date", "attendance date", "shift date", "التاريخ", "اليوم")
 
 KINDS = {
-    "employees": {"label": "Employees", "required": True, "names": ("employees", "staff", "staff list", "workforce", "people", "personnel", "headcount", "team members", "employee master", "الموظفين", "الموظفون"), "fields": {
-        "employee_id": EMP_ID, "team": TEAM,
-        "department": F("Department", False, "text", "department", "department name", "division", "business unit", "function", "directorate", "branch", "area", "القسم", "الإدارة", "الادارة"),
-        "role": F("Job role", False, "text", "job role", "role", "job title", "title", "position", "designation", "occupation", "job", "grade title", "المسمى الوظيفي", "الوظيفة", "المنصب"),
-        "hourly_rate": F("Hourly pay", False, "number", "hourly rate", "hourly pay", "rate per hour", "pay rate", "rate", "wage", "hourly wage", "cost per hour", "hourly cost", "أجر الساعة", "الأجر بالساعة"),
-        "open_to_extra": F("Open to extra shifts", False, "bool", "open to extra shifts", "open to extra", "extra shifts", "available for overtime", "overtime ok", "ok for overtime", "accepts overtime", "willing to work overtime", "volunteer overtime", "متاح للعمل الإضافي")}},
-    "skills": {"label": "Skills", "required": False, "names": ("skills", "competencies", "skill matrix", "capabilities", "qualifications", "certifications", "training", "المهارات"), "fields": {
-        "employee_id": EMP_ID,
-        "skill": F("Skill", True, "text", "skill", "skill name", "competency", "competence", "capability", "qualification", "certificate", "certification name", "training", "course", "المهارة", "الكفاءة"),
-        "level": F("Level (1 to 5)", False, "level", "level", "skill level", "proficiency", "proficiency level", "rating", "score", "expertise", "المستوى", "مستوى المهارة"),
-        "certified": F("Certified", False, "bool", "certified", "is certified", "certification", "licensed", "accredited", "has certificate", "معتمد", "حاصل على شهادة")}},
-    "roster": {"label": "Shifts", "required": True, "names": ("shifts", "roster", "duty roster", "rota", "schedule", "timetable", "shift plan", "assignments", "جدول المناوبات", "المناوبات"), "fields": {
-        "employee_id": EMP_ID, "date": DATE("shift date", "duty date", "roster date", "scheduled date"),
-        "shift": F("Shift", False, "shift", "shift", "shift type", "shift name", "duty", "duty type", "shift code", "slot", "start time", "shift start", "from time", "المناوبة", "نوع المناوبة", "الوردية")}},
-    "workload": {"label": "Daily work", "required": True, "names": ("workload", "daily work", "demand", "daily load", "volume", "work volume", "activity", "حجم العمل"), "fields": {
-        "team": TEAM, "date": DATE("activity date", "report date"),
-        "demand_hours": F("Hours of work needed", True, "number", "hours of work needed", "work hours needed", "work hours required", "required hours", "demand hours", "demand", "workload", "workload hours", "work hours", "hours needed", "hours required", "labour hours required", "ساعات العمل المطلوبة", "ساعات العمل"),
-        "backlog_hours": F("Backlog hours", False, "number", "backlog hours", "backlog", "pending hours", "outstanding hours", "unfinished hours", "open hours", "carry over hours", "الأعمال المتأخرة"),
-        "overtime_hours": F("Overtime hours", False, "number", "overtime hours", "overtime", "extra hours", "additional hours", "ساعات العمل الإضافية", "العمل الإضافي")}},
-    "absences": {"label": "Time away", "required": False, "names": ("absences", "leave", "leaves", "time off", "vacation", "holidays", "annual leave", "الإجازات"), "fields": {
-        "employee_id": EMP_ID,
-        "start": F("First day away", True, "date", "first day away", "start date", "start", "from", "from date", "leave start", "date from", "absent from", "begin", "من تاريخ", "تاريخ البداية"),
-        "end": F("Last day away", False, "date", "last day away", "end date", "end", "to", "until", "to date", "leave end", "date to", "return date", "till", "إلى تاريخ", "تاريخ النهاية")}},
-    "tasks": {"label": "Open tasks", "required": False, "names": ("tasks", "open tasks", "tickets", "jobs", "work orders", "cases", "requests", "المهام"), "fields": {
-        "team": TEAM,
-        "title": F("Task", True, "text", "task", "task name", "title", "subject", "description", "summary", "ticket", "work order", "job name", "المهمة", "الوصف"),
-        "est_hours": F("Estimated hours", False, "number", "estimated hours", "hours", "effort", "effort hours", "duration", "estimate", "planned hours", "الساعات المقدرة"),
-        "due": F("Due date", False, "date", "due date", "due", "deadline", "target date", "complete by", "تاريخ الاستحقاق"),
-        "priority": F("Priority", False, "text", "priority", "urgency", "importance", "severity", "الأولوية"),
-        "skill": F("Skill needed", False, "text", "skill needed", "required skill", "skill required", "skill", "needs skill", "المهارة المطلوبة"),
-        "certified": F("Certificate needed", False, "bool", "certificate needed", "certification required", "certified only", "needs certificate", "يتطلب شهادة"),
-        "employee_id": {**EMP_ID, "label": "Owner (employee ID)", "required": False, "aliases": ("owner", "assignee", "assigned to", "responsible", "owner id", "assignee id", "handled by", "employee id", "staff number", "المسؤول")}}},
-    "budgets": {"label": "Budgets", "required": False, "names": ("budgets", "budget", "department budgets", "الميزانية"), "fields": {
-        "department": F("Department", True, "text", "department", "department name", "division", "business unit", "القسم", "الإدارة"),
-        "weekly_budget": F("Weekly budget", True, "number", "weekly budget", "budget", "budget per week", "staff budget", "labour budget", "الميزانية الأسبوعية", "الميزانية")}}}
-# A day's attendance list. It is uploaded on its own page, so it is not one of the company's files above.
-ATTENDANCE = {"label": "Attendance", "required": False, "names": ("attendance", "attendance sheet", "daily attendance", "time sheet", "timesheet", "الحضور"), "fields": {
-    "employee_id": {**EMP_ID, "required": False}, "team": {**TEAM, "required": False}, "date": {**DATE("attendance date", "shift date"), "required": False},
+    "employees": {"label": "Employees", "names": ("employees", "staff", "staff list", "workforce", "people", "personnel", "headcount", "team members", "الموظفين", "الموظفون"), "fields": {
+        "name": {**NAME, "required": True}, "number": NUMBER, "department": DEPARTMENT, "team": TEAM, "role": ROLE,
+        "skills": F("Skills", False, "any", "skills", "skill", "competencies", "qualifications", "certifications", "capabilities", "expertise", "trained in", "المهارات", "المهارة"),
+        "available_hours": F("Weekly hours", False, "number", "weekly hours", "hours per week", "available hours", "contract hours", "contracted hours", "working hours", "hours", "ساعات العمل الأسبوعية"),
+        "hourly_cost": F("Hourly pay", False, "number", "hourly pay", "hourly cost", "hourly rate", "rate per hour", "pay rate", "rate", "wage", "hourly wage", "cost per hour", "أجر الساعة", "الأجر بالساعة"),
+        "monthly_pay": F("Monthly pay", False, "number", "monthly pay", "monthly salary", "salary", "basic salary", "gross salary", "pay per month", "الراتب", "الراتب الشهري"),
+        "also": F("Can also work in", False, "any", "can also work in", "also works in", "other departments", "second department", "cross trained", "cross trained in", "backup department", "can help in")}},
+    "work": {"label": "Daily work", "names": ("daily work", "work", "work history", "workload", "demand", "volume", "activity", "حجم العمل"), "fields": {
+        "department": DEPARTMENT, "date": DATE,
+        "hours": F("Hours of work", True, "number", "hours of work", "hours of work needed", "work hours needed", "work hours", "hours worked", "hours", "required hours", "demand hours", "demand", "workload", "workload hours", "hours needed", "hours required", "labour hours", "total hours", "ساعات العمل المطلوبة", "ساعات العمل")}},
+    "tasks": {"label": "Open tasks", "names": ("tasks", "open tasks", "tickets", "jobs", "work orders", "cases", "requests", "projects", "المهام"), "fields": {
+        "title": F("Task", True, "text", "task", "task name", "title", "subject", "description", "summary", "ticket", "work order", "job name", "project", "المهمة", "الوصف"), "department": DEPARTMENT,
+        "hours_required": F("Hours required", True, "number", "hours required", "estimated hours", "hours", "effort", "effort hours", "duration", "estimate", "planned hours", "hours needed", "الساعات المقدرة"),
+        "hours_completed": F("Hours done", False, "number", "hours done", "hours completed", "completed hours", "hours spent", "progress hours", "actual hours"),
+        "required_skill": F("Skill needed", False, "text", "skill needed", "required skill", "skill required", "skill", "needs skill", "المهارة المطلوبة"),
+        "priority": F("Priority", False, "text", "priority", "urgency", "importance", "severity", "الأولوية")}}}
+# A day's attendance list is uploaded in its own box, so it is not one of the files above.
+ATTENDANCE = {"label": "Attendance", "names": ("attendance",), "fields": {
+    "name": NAME, "number": NUMBER, "department": {**DEPARTMENT, "required": False}, "date": {**DATE, "required": False},
     "status": F("Status", False, "text", "status", "attendance", "attendance status", "present or absent", "presence", "remarks", "الحالة", "الحضور"),
-    "time_in": F("Time in", False, "any", "time in", "in", "check in", "clock in", "punch in", "arrival", "in time", "وقت الحضور", "وقت الدخول"),
-    "time_out": F("Time out", False, "any", "time out", "out", "check out", "clock out", "punch out", "departure", "out time", "وقت الانصراف", "وقت الخروج"),
-    "role": KINDS["employees"]["fields"]["role"]}}
+    "time_in": F("Time in", False, "any", "time in", "in", "check in", "clock in", "punch in", "arrival", "in time", "وقت الحضور", "وقت الدخول")}}
 # Personal details the planner does not need. They are recognised so they can be left out.
-PERSONAL = ("name", "full name", "employee name", "staff name", "first name", "last name", "surname", "family name", "middle name", "email", "email address", "phone", "phone number", "mobile", "mobile number", "telephone", "address",
+PERSONAL = ("email", "email address", "phone", "phone number", "mobile", "mobile number", "telephone", "address",
             "home address", "date of birth", "birth date", "dob", "age", "gender", "sex", "nationality", "passport", "passport number", "emirates id", "national id", "visa number", "visa", "iban", "bank account", "religion", "marital status",
-            "emergency contact", "leave reason", "reason", "medical reason", "diagnosis", "salary", "monthly salary", "الاسم", "اسم الموظف", "الهاتف", "البريد الإلكتروني", "الجنسية", "رقم الجواز", "رقم الهوية", "تاريخ الميلاد", "الراتب")
+            "emergency contact", "leave reason", "reason", "medical reason", "diagnosis", "الهاتف", "البريد الإلكتروني", "الجنسية", "رقم الجواز", "رقم الهوية", "تاريخ الميلاد")
 SHORT = {"emp": "employee", "empl": "employee", "dept": "department", "dep": "department", "no": "number", "num": "number", "nr": "number", "nbr": "number", "hrs": "hours", "hr": "hour", "ot": "overtime", "qty": "quantity", "reqd": "required", "req": "required",
          "dt": "date", "desc": "description", "est": "estimated", "avail": "available", "cert": "certified", "certs": "certified", "prio": "priority", "pos": "position", "desig": "designation", "shft": "shift", "mgr": "manager", "center": "centre", "centers": "centre", "labor": "labour",
          "tel": "telephone", "org": "organisation", "wk": "week", "wkly": "weekly", "accreditation": "certified"}
@@ -107,9 +87,6 @@ def similarity(a: str, b: str) -> float:
 # ---------------------------------------------------------------- values
 YES = {"yes", "y", "true", "1", "x", "✓", "ok", "certified", "نعم", "valid", "available"}
 NO = {"no", "n", "false", "0", "", "-", "none", "لا", "expired", "not certified", "n/a"}
-SHIFTS = {"Morning": ("morning", "am", "early", "day", "first", "m", "a shift", "shift 1", "1", "صباحي", "صباحية", "الصباح"), "Afternoon": ("afternoon", "pm", "evening", "late", "second", "e", "swing", "b shift", "shift 2", "2", "مسائي", "مسائية", "المساء"),
-          "Night": ("night", "overnight", "graveyard", "third", "n", "c shift", "shift 3", "3", "ليلي", "ليلية", "الليل")}
-LEVELS = {"none": 0, "beginner": 1, "basic": 2, "novice": 1, "trainee": 1, "junior": 2, "intermediate": 3, "competent": 3, "good": 3, "advanced": 4, "senior": 4, "very good": 4, "expert": 5, "master": 5, "excellent": 5, "مبتدئ": 1, "متوسط": 3, "متقدم": 4, "خبير": 5}
 PRIORITY = {"Low": ("low", "minor", "p4", "4", "منخفضة"), "Medium": ("medium", "normal", "standard", "moderate", "p3", "3", "متوسطة"), "High": ("high", "major", "important", "p2", "2", "عالية"), "Urgent": ("urgent", "critical", "emergency", "asap", "p1", "1", "عاجلة")}
 
 
@@ -154,30 +131,6 @@ def pick(v, table) -> str | None:
     return None
 
 
-def to_shift(v) -> str | None:
-    if blank(v):
-        return None
-    if isinstance(v, timedelta):
-        h = v.seconds // 3600
-    elif hasattr(v, "hour"):
-        h = v.hour
-    else:
-        if s := pick(v, SHIFTS):
-            return s
-        m = re.match(r"\s*(\d{1,2})[:.h](\d{2})\s*(am|pm)?", str(v).translate(ARABIC_DIGITS), re.I)
-        if not m:
-            return None
-        h = int(m.group(1)) % 12 + 12 * (m.group(3).lower() == "pm") if m.group(3) else int(m.group(1))
-    return "Morning" if 4 <= h < 12 else "Afternoon" if 12 <= h < 20 else "Night"
-
-
-def to_level(v) -> int | None:
-    if isinstance(v, str) and norm(v) in LEVELS:
-        return LEVELS[norm(v)]
-    n = to_number(str(v).split("/")[0]) if v is not None else None
-    return int(max(1, min(5, round(n / 20 if n > 10 else n / 2 if n > 5 else n)))) if n is not None else None
-
-
 FORMATS = ("%Y-%m-%d", "%Y/%m/%d", "%d %b %Y", "%d %B %Y", "%d-%b-%Y", "%d-%b-%y", "%b %d %Y", "%B %d %Y")
 
 
@@ -218,8 +171,8 @@ def fits(typ: str, values: list) -> float | None:
     if not v:
         return None
     dp = date_parser(v)
-    test = {"date": lambda x: dp(x) is not None, "number": lambda x: to_number(x) is not None, "bool": lambda x: to_bool(x) is not None, "shift": lambda x: to_shift(x) is not None,
-            "level": lambda x: to_level(x) is not None, "id": lambda x: not isinstance(x, (datetime, date)) and to_id(x) is not None and len(str(x)) <= 40, "any": lambda x: True, "text": lambda x: not isinstance(x, (datetime, date)) and to_number(x) is None}[typ]
+    test = {"date": lambda x: dp(x) is not None, "number": lambda x: to_number(x) is not None, "bool": lambda x: to_bool(x) is not None, 
+            "id": lambda x: not isinstance(x, (datetime, date)) and to_id(x) is not None and len(str(x)) <= 40, "any": lambda x: True, "text": lambda x: not isinstance(x, (datetime, date)) and to_number(x) is None}[typ]
     return sum(map(bool, map(test, v))) / len(v)
 
 
@@ -249,16 +202,13 @@ def is_personal(header: str) -> bool:
     return any(similarity(n, norm(p)) >= .93 for p in PERSONAL)
 
 
-def match_columns(kind: str, headers: list[str], columns: list[list], remembered: dict[str, str]) -> list[dict]:
+def match_columns(kind: str, headers: list[str], columns: list[list]) -> list[dict]:
     """One field per column and one column per field; the surest pair wins first."""
     fields, pairs = (ATTENDANCE if kind == "attendance" else KINDS[kind])["fields"], []
     out = [{"header": h, "field": None, "how": "none", "confidence": 0.0} for h in headers]
     for i, h in enumerate(headers):
-        n = norm(h)
         for f, spec in fields.items():
             s, how = score(h, spec, columns[i])
-            if how != "known" and remembered.get(n) == f:
-                s, how = .99, "remembered"
             if how == "similar" and is_personal(h):
                 continue
             if s >= .72:
@@ -274,11 +224,11 @@ def match_columns(kind: str, headers: list[str], columns: list[list], remembered
     return out
 
 
-def sheet_kind(name: str, headers: list[str], columns: list[list], remembered: dict) -> tuple[str | None, float]:
+def sheet_kind(name: str, headers: list[str], columns: list[list]) -> tuple[str | None, float]:
     """The sheet's own name helps, but the columns decide."""
     best = (None, 0.0)
     for kind, spec in KINDS.items():
-        m = match_columns(kind, headers, columns, remembered.get(kind, {}))
+        m = match_columns(kind, headers, columns)
         got = {c["field"]: c["confidence"] for c in m if c["field"]}
         req = [f for f, s in spec["fields"].items() if s["required"]]
         named = max(similarity(norm(name), norm(a)) for a in spec["names"])

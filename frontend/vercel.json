@@ -1,0 +1,1 @@
+{ "redirects": [{ "source": "/(.*)", "destination": "https://workforce-intelligence-api-lhxq.onrender.com", "permanent": false }] }
