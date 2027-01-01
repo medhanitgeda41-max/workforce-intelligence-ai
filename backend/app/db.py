@@ -8,7 +8,7 @@ import re
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import quote
 
-from sqlalchemy import Boolean, Date, DateTime, Float, ForeignKey, Integer, MetaData, String, Text, UniqueConstraint, create_engine, delete, event, text
+from sqlalchemy import Boolean, Date, DateTime, Float, ForeignKey, Integer, MetaData, String, Text, UniqueConstraint, create_engine, delete, event, select, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 
@@ -53,6 +53,7 @@ def ref(table: str, **kw):
 
 class Organisation(Base):
     __tablename__ = "organisations"
+    __table_args__ = {"sqlite_autoincrement": True}     # a number is never used twice, so an old login can never open a new account
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(80))
     is_demo: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -63,6 +64,7 @@ class Organisation(Base):
 
 class User(Base):
     __tablename__ = "users"
+    __table_args__ = {"sqlite_autoincrement": True}     # a number is never used twice, so an old login can never open a new account
     id: Mapped[int] = mapped_column(primary_key=True)
     org_id: Mapped[int] = org_column()
     name: Mapped[str] = mapped_column(String(80))
@@ -183,7 +185,6 @@ class Event(Base):
 
 
 DATA = (Event, Assignment, Approval, Plan, Run, Attendance, WorkDay, Task, Employee)
-DEMO_DAYS = 7
 
 
 def init_db():
@@ -201,5 +202,6 @@ def clear_data(db, org_id: int):
         db.execute(delete(t).where(t.org_id == org_id))
 
 
-def remove_old_demos(db):
-    db.execute(delete(Organisation).where(Organisation.is_demo, Organisation.created_at < now() - timedelta(days=DEMO_DAYS)))
+def remove_unused_demos(db):
+    """Only demos that never held any data. A demo somebody works in is kept like a normal account."""
+    db.execute(delete(Organisation).where(Organisation.is_demo, Organisation.created_at < now() - timedelta(days=30), *(~Organisation.id.in_(select(t.org_id)) for t in (Employee, WorkDay, Task))))

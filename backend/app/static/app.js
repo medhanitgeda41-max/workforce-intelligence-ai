@@ -49,7 +49,7 @@ function door() {
     </form></div>
     <div class="show"><div class="sample" aria-hidden="true">${tones.map(t => `<i style="background:${tone(t)}"></i>`).join("")}</div>
       <div class="tight"><h2>See where you will be short of people next week</h2><p class="soft">Upload your employees and their daily work. Ten AI agents make a forecast and the cheapest shift plan. You decide if it is used.</p></div>
-      <div class="tight"><h3>Just want to try it?</h3><p class="soft">The demo account works like a normal one and starts empty, so you upload your own files. It is private to this browser and is deleted after 7 days, unless you sign up inside it.</p></div>
+      <div class="tight"><h3>Just want to try it?</h3><p class="soft">The demo is a normal account with everything in it, only without email and password. It starts empty, and what you upload stays. Open it again with this button in the same browser.</p></div>
       <div><button data-do="demo" ${busy ? "disabled" : ""}>Open demo account</button></div></div></div>`;
 }
 
@@ -68,8 +68,7 @@ function draw() {
   if (!S.me) { const old = $("form") && Object.fromEntries(new FormData($("form"))); app.innerHTML = door(); if (old) for (const [k, v] of Object.entries(old)) { const i = $(`[name=${k}]`); if (i) i.value = v; } return; }
   const waiting = S.plans.some(p => p.status === "proposed");
   app.innerHTML = `<header><strong>Workforce Intelligence AI</strong><nav aria-label="Pages">${Object.entries(TABS).map(([k, v]) => `<button data-tab="${k}" ${tab === k ? 'aria-current="page"' : ""}>${v}${k === "agents" && waiting ? ' <span class="red" title="A plan is waiting for you">●</span>' : ""}</button>`).join("")}</nav>
-    <span class="who small">${esc(S.me.company)} <button class="link" data-do="logout">Log out</button></span></header>
-    ${S.me.demo ? `<div class="banner">This is a demo account with every function. Log out or wait 7 days and its data is gone. <button class="link" data-do="keep">Sign up to keep it</button></div>` : ""}
+    <span class="who small">${esc(S.me.company)} ${S.me.demo ? `<button class="link" data-do="keep">Sign up</button> ` : ""}<button class="link" data-do="logout">Log out</button></span></header>
     <main>${{ data, capacity, agents, ask }[tab]()}</main>`;
   for (const k of opened) { const x = $(`details[data-key="${k}"]`); if (x) x.open = true; }
   if (typed && $("#question")) $("#question").value = typed;
@@ -235,7 +234,7 @@ const FORMS = {
 const DO = {
   switch: () => { form = form === "signup" ? "login" : "signup"; draw(); },
   demo: () => doing(async () => { await api("/demo", "POST"); await load(); tab = ready() ? "capacity" : "data"; }),
-  logout: () => { if (S.me.demo && S.counts.employees && !confirm("Logging out of the demo removes your way back to its data. Log out?")) return; doing(async () => { await api("/logout", "POST"); reset(); S = { me: null }; form = "login"; }); },
+  logout: () => { doing(async () => { await api("/logout", "POST"); reset(); S = { me: null }; form = "login"; }); },
   keep: () => { S = { me: null }; form = "signup"; draw(); },
   store: () => doing(async () => { await send(true); preview = null; files = []; view = cell = null; await load(); say("Saved."); }),
   drop: () => { preview = null; draw(); }, droplist: () => { list = null; draw(); },

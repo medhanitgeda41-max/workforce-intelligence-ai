@@ -11,9 +11,9 @@ import jwt
 from fastapi import HTTPException, Request, Response
 from sqlalchemy.exc import IntegrityError
 
-from .db import DEMO_DAYS, Organisation, SessionLocal, User, remove_old_demos
+from .db import Organisation, SessionLocal, User, remove_unused_demos
 
-COOKIE, DAY = "workforce_session", 86400
+COOKIE, DEMO, DAY = "workforce_session", "workforce_demo", 86400
 SECRET = os.getenv("JWT_SECRET", "")
 ONLINE = os.getenv("ENVIRONMENT", "").lower() == "production" or bool(os.getenv("RENDER"))
 if len(SECRET) < 32:
@@ -46,10 +46,11 @@ def limit(request: Request, name: str, most: int, seconds: int, everyone=False):
     q.append(t)
 
 
-def start_session(response: Response, user: User, demo: bool):
-    age = DEMO_DAYS * DAY if demo else DAY // 2
-    token = jwt.encode({"sub": str(user.id), "exp": int(time.time()) + age}, SECRET, "HS256")
-    response.set_cookie(COOKIE, token, max_age=age, httponly=True, secure=ONLINE, samesite="lax")
+def start_session(response: Response, user_id: int, demo: bool):
+    """Everybody gets the same session. A demo also leaves a key in this browser, because it has no password to come back with."""
+    for name, age in ((COOKIE, DAY // 2), *(((DEMO, 400 * DAY),) if demo else ())):
+        token = jwt.encode({"sub": str(user_id), "for": name, "exp": int(time.time()) + age}, SECRET, "HS256")
+        response.set_cookie(name, token, max_age=age, httponly=True, secure=ONLINE, samesite="lax")
 
 
 class Me:
@@ -59,10 +60,13 @@ class Me:
         self.company, self.demo = org.name, org.is_demo
 
 
-def maybe_me(request: Request) -> Me | None:
+def maybe_me(request: Request, cookie=COOKIE) -> Me | None:
     try:
-        uid = int(jwt.decode(request.cookies.get(COOKIE, ""), SECRET, algorithms=["HS256"], options={"require": ["exp", "sub"]})["sub"])
+        t = jwt.decode(request.cookies.get(cookie, ""), SECRET, algorithms=["HS256"], options={"require": ["exp", "sub"]})
+        uid = int(t["sub"])
     except (jwt.PyJWTError, ValueError):
+        return None
+    if t.get("for", COOKIE) != cookie:
         return None
     with SessionLocal() as db:
         u = db.get(User, uid)
@@ -109,9 +113,9 @@ def log_in(email: str, password: str) -> User:
 
 
 def open_demo() -> User:
-    """A new, empty company with every function of a normal account. It is private to this browser."""
+    """A new, empty company: the same as a normal account, only without email and password. It is private to this browser."""
     with SessionLocal.begin() as db:
-        remove_old_demos(db)
+        remove_unused_demos(db)
         org = Organisation(name="Demo company", is_demo=True)
         db.add(org)
         db.flush()

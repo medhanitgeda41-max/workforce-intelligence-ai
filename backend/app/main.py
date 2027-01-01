@@ -94,7 +94,7 @@ class LogIn(BaseModel):
 def signup(b: SignUp, request: Request, response: Response):
     limit(request, "signup", 10, 3600)
     user = auth.sign_up(b.company.strip(), b.name.strip(), b.email, b.password, auth.maybe_me(request))
-    auth.start_session(response, user, False)
+    auth.start_session(response, user.id, False)
     return {"ok": True}
 
 
@@ -102,16 +102,17 @@ def signup(b: SignUp, request: Request, response: Response):
 def login(b: LogIn, request: Request, response: Response):
     limit(request, "login", 20, 900)
     limit(request, "login:" + b.email.strip().lower(), 10, 900, everyone=True)
-    auth.start_session(response, auth.log_in(b.email, b.password), False)
+    auth.start_session(response, auth.log_in(b.email, b.password).id, False)
     return {"ok": True}
 
 
 @app.post("/api/demo")
 def demo(request: Request, response: Response):
-    now = auth.maybe_me(request)
-    if not (now and now.demo):                          # coming back to the same demo keeps its data
+    """The same demo opens again in this browser, with everything in it, also after logging out."""
+    now = next((m for c in (auth.COOKIE, auth.DEMO) if (m := auth.maybe_me(request, c)) and m.demo), None)
+    if not now:
         limit(request, "demo", 10, 3600)
-        auth.start_session(response, auth.open_demo(), True)
+    auth.start_session(response, now.user_id if now else auth.open_demo().id, True)
     return {"ok": True}
 
 

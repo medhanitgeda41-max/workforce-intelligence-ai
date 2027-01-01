@@ -74,7 +74,9 @@ def test_demo_does_everything_and_can_be_kept():
     d = TestClient(app)
     d.post("/api/demo")
     up(d)
-    d.post("/api/demo")                                 # pressing the button again keeps the same demo
+    d.post("/api/logout")                               # logging out loses nothing: the button opens the same demo
+    assert state(d)["me"] is None
+    d.post("/api/demo")
     assert state(d)["counts"]["employees"] == 39 and state(d)["me"]["demo"]
     d.post("/api/run")
     p = state(d)["plans"][0]["id"]
@@ -83,6 +85,22 @@ def test_demo_does_everything_and_can_be_kept():
     assert d.post("/api/signup", json={"company": "Kept Ltd", "name": "K", "email": next(mail), "password": PASSWORD}).status_code == 200
     s = state(d)
     assert s["me"] == {**s["me"], "company": "Kept Ltd", "demo": False} and s["counts"]["employees"] == 39
+    d.post("/api/logout")
+    d.post("/api/demo")                                 # the old demo key must not open the new password-protected account
+    assert state(d)["me"]["demo"] and state(d)["counts"]["employees"] == 0
+
+
+def test_only_unused_demos_are_removed():
+    from datetime import datetime, timezone
+    used, unused = TestClient(app), TestClient(app)
+    for c in (used, unused):
+        c.post("/api/demo")
+    up(used)
+    with SessionLocal.begin() as db:
+        for o in db.scalars(select(Organisation).where(Organisation.is_demo)):
+            o.created_at = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    TestClient(app).post("/api/demo")
+    assert state(used)["counts"]["employees"] == 39 and state(unused)["me"] is None
 
 
 # uploads -------------------------------------------------------------

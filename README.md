@@ -6,7 +6,7 @@ Upload who works where and the daily work. Ten AI agents make a forecast and the
 
 ## How it works
 
-1. **Sign up** with an email and password, or open the demo account. Every account has its own empty, private company.
+1. **Sign up** with an email and password, or open the demo: the same account without a password, kept in that browser. Every account has its own empty, private company.
 2. **Upload** employees and at least 35 days of daily work (Excel or CSV). Open tasks are optional. The app shows what it understood before it saves.
 3. **Daily attendance** as a photo, Excel or CSV. The date and department are compared, names are matched, new people can be registered.
 4. **Start the agents.** LangGraph runs two separate graphs:
