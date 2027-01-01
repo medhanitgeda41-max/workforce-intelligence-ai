@@ -18,8 +18,8 @@ export default function Chat() {
     catch (e) { setBad((e as Error).message); setList(before); setQ(question); } finally { setBusy(false); } };
   return <Page title="Ask about your data" lead="Ask about people, attendance, the forecast, or the shift plan and its cost. Answers use only what you uploaded.">
     <section className="sheet flex min-h-[58vh] flex-col">
-      <div className="flex-1 space-y-5" aria-live="polite">{list.map((m, i) => m.role === "user" ? <p key={i} className="ml-auto w-fit max-w-[85%] rounded-lg bg-pegwash px-4 py-2.5">{m.text}</p>
-        : <div key={i} className="max-w-[75ch]"><p className="whitespace-pre-line">{m.text}</p>{m.note && <p className="mt-1 text-[14px] text-soft">{m.note}</p>}{m.facts && <details className="mt-1.5 text-[14px]"><summary className="text-[#28509a]">Where this comes from</summary><ul className="mt-1 list-disc space-y-0.5 pl-5 text-soft">{m.facts.map(f => <li key={f}>{f}</li>)}</ul></details>}</div>)}
+      <div className="flex-1 space-y-5" aria-live="polite">{list.map((m, i) => m.role === "user" ? <p key={i} dir="auto" className="ml-auto w-fit max-w-[85%] rounded-lg bg-pegwash px-4 py-2.5">{m.text}</p>
+        : <div key={i} className="max-w-[75ch]"><p dir="auto" className="whitespace-pre-line">{m.text}</p>{m.note && <p className="mt-1 text-[14px] text-soft">{m.note}</p>}{m.facts && <details className="mt-1.5 text-[14px]"><summary className="text-[#28509a]">Where this comes from</summary><ul className="mt-1 list-disc space-y-0.5 pl-5 text-soft">{m.facts.map(f => <li key={f}>{f}</li>)}</ul></details>}</div>)}
         {busy && <p role="status" className="working text-soft">Looking it up…</p>}<div ref={end} /></div>
       {!list.length && <div className="mb-5 flex flex-wrap gap-2">{(ASK[st.stage] ?? ASK.uploaded).map(x => <button key={x} className="btn btn-line" disabled={busy} onClick={() => send(x)}>{x}</button>)}</div>}
       {bad && <p role="alert" className="mb-3 rounded bg-badwash p-3 text-bad">{bad}</p>}

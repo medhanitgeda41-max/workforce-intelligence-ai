@@ -183,6 +183,11 @@ def test_chat_follows_the_topic_in_english_and_arabic(hotel):
     assert any("The people in Kitchen" in f for f in chat.answer("and the concierge?", before)["facts"])              # a follow-up
 
 
+def test_chat_can_say_how_busy_a_team_will_be(hotel):
+    assert any("Kitchen is forecast" in f and "about as busy as last week" in f for f in chat.sentence_facts("Is the kitchen busy next week?")[0])
+    assert (chat.compared(120, 100), chat.compared(80, 100)) == ("busier than last week", "quieter than last week")
+
+
 def test_chat_waits_once_for_the_free_limit(monkeypatch):
     import httpx
     calls = []
