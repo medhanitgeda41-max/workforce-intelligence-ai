@@ -5,7 +5,7 @@ const num = (v, d = 0) => Number(v).toLocaleString("en", { maximumFractionDigits
 const day = (s, o = { weekday: "short", day: "numeric", month: "short" }) => new Date(s + "T12:00").toLocaleDateString("en-GB", o);
 const today = () => { const d = new Date(); return new Date(d - d.getTimezoneOffset() * 6e4).toISOString().slice(0, 10); };
 const plural = (n, w) => `${num(n)} ${w}${n === 1 ? "" : "s"}`;
-let S = null, FIELDS = null, tab = "data", form = "signup", view = null, cell = null, preview = null, files = [], fix = {}, list = null, talk = [], busy = false, timer = 0, openPlan = null;
+let S = null, FIELDS = null, tab = "about", guest = location.hash === "#about", form = "signup", view = null, cell = null, preview = null, files = [], fix = {}, list = null, talk = [], busy = false, timer = 0, openPlan = null;
 const listForm = { calendar: today(), department: "" };
 
 // ---------------------------------------------------------------- talking to the server
@@ -50,7 +50,7 @@ function door() {
     <div class="show"><div class="sample" aria-hidden="true">${tones.map(t => `<i style="background:${tone(t)}"></i>`).join("")}</div>
       <div class="tight"><h2>See where you will be short of people next week</h2><p class="soft">Upload your employees and their daily work. Ten AI agents make a forecast and the cheapest shift plan. You decide if it is used.</p></div>
       <div class="tight"><h3>Just want to try it?</h3><p class="soft">The demo is a normal account with everything in it, only without email and password. It starts empty, and what you upload stays. Open it again with this button in the same browser.</p></div>
-      <div><button data-do="demo" ${busy ? "disabled" : ""}>Open demo account</button></div></div></div>`;
+      <div class="row"><button data-do="demo" ${busy ? "disabled" : ""}>Open demo account</button><button class="link" data-do="read">What is this app?</button></div></div></div>`;
 }
 
 // ---------------------------------------------------------------- colours: red is too few people, purple is more than needed
@@ -61,21 +61,71 @@ function tone(x) {
 const inkOn = x => Math.abs(x) > .22 ? "#fff" : "#201d3a";
 
 // ---------------------------------------------------------------- the frame
-const TABS = { data: "Upload", capacity: "Forecast", agents: "AI agents", ask: "Ask" };
+const TABS = { about: "About", data: "Upload", capacity: "Forecast", agents: "AI agents", ask: "Ask" };
 function draw() {
   if (!S) return;
   const keep = document.activeElement?.id, at = keep && document.activeElement.selectionStart, typed = $("#question")?.value, opened = [...document.querySelectorAll("details[data-key][open]")].map(x => x.dataset.key);
+  if (!S.me && guest) { app.innerHTML = `<header><strong>Workforce Intelligence AI</strong><nav></nav><button data-do="switch">Log in</button></header><main>${about()}</main>`; return; }
   if (!S.me) { const old = $("form") && Object.fromEntries(new FormData($("form"))); app.innerHTML = door(); if (old) for (const [k, v] of Object.entries(old)) { const i = $(`[name=${k}]`); if (i) i.value = v; } return; }
   const waiting = S.plans.some(p => p.status === "proposed");
   app.innerHTML = `<header><strong>Workforce Intelligence AI</strong><nav aria-label="Pages">${Object.entries(TABS).map(([k, v]) => `<button data-tab="${k}" ${tab === k ? 'aria-current="page"' : ""}>${v}${k === "agents" && waiting ? ' <span class="red" title="A plan is waiting for you">●</span>' : ""}</button>`).join("")}</nav>
     <span class="who small">${esc(S.me.company)} ${S.me.demo ? `<button class="link" data-do="keep">Sign up</button> ` : ""}<button class="link" data-do="logout">Log out</button></span></header>
-    <main>${{ data, capacity, agents, ask }[tab]()}</main>`;
+    <main>${{ about, data, capacity, agents, ask }[tab]()}</main>`;
   for (const k of opened) { const x = $(`details[data-key="${k}"]`); if (x) x.open = true; }
   if (typed && $("#question")) $("#question").value = typed;
   if (keep && $("#" + keep)) { const e = $("#" + keep); e.focus(); try { e.setSelectionRange(at, at); } catch { } }
 }
 const off = () => busy || S.run?.status === "working" ? "disabled" : "";
 const ready = () => S.counts.employees > 0 && Object.keys(S.picture.outlook?.departments || {}).length > 0;
+
+// ---------------------------------------------------------------- about: what this is, for people who see it the first time
+const STORY = { monitor: "compares next week's work with the hours each department has", skills: "checks who has the skills that open tasks need, and who can help elsewhere", productivity: "finds where the work per person is heaviest", forecast: "predicts the work of the next seven days and says how wrong it was in the past", optimise: "builds up to three shift plans and looks for the lowest cost", risk: "tests every plan against the rules on rest, hours and skills", approval: "writes a short brief, then waits for the manager", execution: "saves exactly the shifts that were approved", verification: "reads the saved shifts again and removes them if anything is different", learning: "compares the forecast with what really happened and corrects the next one" };
+const picture = (file, w, h, alt, text) => `<figure><a href="/static/img/${file}.webp" target="_blank" rel="noopener"><img src="/static/img/${file}.webp" width="${w}" height="${h}" alt="${alt}" loading="lazy"></a><figcaption>${text}</figcaption></figure>`;
+function about() {
+  const go = `<button class="main" data-do="start">Start here</button>`;
+  return `<article class="story">
+  <h1>Know where you will be short of people before the week begins</h1>
+  <p class="lead">Workforce Intelligence AI turns the files a company already has into a forecast and a shift plan for next week. Ten AI agents do the work. A manager makes the decision.</p>
+  <div class="row">${go}<span class="soft">You need two lists: your employees and your daily work.</span></div>
+
+  <h2>The problem</h2>
+  <p>In many companies the weekly shifts are made by hand, from a spreadsheet and experience. The busy day shows itself only when it arrives. One department is overloaded while the one next door has hours to spare, and nobody sees both at the same time.</p>
+  <p>The app puts both on one screen. Red means too few people, purple means more than needed.</p>
+  ${picture("before", 1629, 692, "Grid of four hotel departments and seven days. Front Desk is red at the weekend, Call Center is purple during the week.", "An invented hotel before planning. Front Desk is 26 hours short on Saturday, while Call Center has hours to spare from Monday.")}
+
+  <h2>How it works</h2>
+  <h3>You upload what you already have</h3>
+  <p>Employees with their department, and the hours of work for at least 35 days, in Excel or CSV. The app recognises different headings, so “Emp No.” and “Employee ID” mean the same. It shows you what it understood before it saves anything.</p>
+  <h3>Every day you add the attendance</h3>
+  <p>A photo of the paper list is enough, or an Excel file. The app compares the date with the calendar and the names with your employees. After three days it also counts how many people really come to work.</p>
+  ${picture("attendance", 1629, 1256, "Attendance list with names, dates and a status for each person. A green line says that the date is the same as the calendar date.", "The attendance list is checked by a person before it is saved.")}
+  <h3>The app predicts next week</h3>
+  <p>Each weekday has its own pattern, and the app combines it with the recent level of work. The app tests its methods on your own past weeks, uses the best one, and shows you how far off it was.</p>
+  ${picture("forecast", 1629, 711, "Line of daily work hours for four weeks, followed by the forecast for the next seven days with a shaded range.", "Four weeks of past work in dark, the next seven days in purple. The shaded area is the likely range.")}
+
+  <h2>Ten agents, each with one job</h2>
+  <p>An agent is a small program with its own task, its own facts and its own conclusion. They are connected with LangGraph, which passes the work from one to the next. The first seven prepare the decision:</p>
+  <ol>${Object.keys(STORY).slice(0, 7).map(k => `<li><strong>${NAMES[k]}</strong> ${STORY[k]}.</li>`).join("")}</ol>
+  <p class="stop">Here everything stops. Nothing continues until a manager approves a plan.</p>
+  <ol start="8">${Object.keys(STORY).slice(7).map(k => `<li><strong>${NAMES[k]}</strong> ${STORY[k]}.</li>`).join("")}</ol>
+  ${picture("agents", 1629, 1569, "The ten agents in a list, each with a green dot and one sentence about its result.", "All ten agents after an approved plan. Under each result you can open the facts it used.")}
+
+  <h2>The result: a plan you can compare</h2>
+  <p>You see what each plan covers, what it costs and how many extra shifts it asks for. In the invented hotel, the plan where everybody stays in their own department leaves 81 hours of work open. The recommended plan leaves 4, and its shifts cost 63,818 instead of 59,728.</p>
+  ${picture("plans", 1629, 665, "Three plans side by side with covered work, open hours, pay and extra shifts.", "Three plans for the same week. The manager approves one or rejects them all.")}
+  ${picture("after", 1629, 785, "The same grid with the plan. Almost every box is pale, which means people and work fit together.", "The same hotel with the approved plan. The red weekend is almost gone.")}
+
+  <h2>What a company gets</h2>
+  <dl><dt>An early warning</dt><dd>You see the short days up to a week ahead, for every department.</dd>
+  <dt>The lowest cost that covers the work</dt><dd>Help from another department and extra shifts are used only where they are the cheapest way.</dd>
+  <dt>Fair and safe weeks</dt><dd>Every plan keeps a day off, the limit on weekly hours and the right skill for each task. People with the same job and pay get an equal share of shifts.</dd>
+  <dt>Answers in plain words</dt><dd>The chatbot answers questions about your own data, in English or Arabic.</dd></dl>
+
+  <h2>Why you can trust the numbers</h2>
+  <p>Every number is calculated from your files. The AI only explains it. If the AI writes a number that is not in your data, its text is thrown away and the calculated result is shown.</p>
+  <p>Each company sees only its own data. Attendance photos are sent to the AI provider to be read and are not stored in the app. It never decides about hiring, firing or pay, and it does not send messages to employees.</p>
+  <div class="end"><h2>Try it with your own team</h2>${go}</div></article>`;
+}
 
 // ---------------------------------------------------------------- upload
 function data() {
@@ -224,7 +274,7 @@ async function small(file) {                          // a phone photo is made s
 }
 async function send(save) { const f = new FormData(); files.forEach(x => f.append("files", x)); f.append("fix", JSON.stringify(fix)); f.append("save", save); return api("/upload", "POST", f); }
 const FORMS = {
-  signup: d => doing(async () => { await api("/signup", "POST", d); await load(); tab = "data"; say("Your account is ready."); }),
+  signup: d => doing(async () => { await api("/signup", "POST", d); await load(); tab = ready() ? "capacity" : "data"; say("Your account is ready."); }),
   login: d => doing(async () => { await api("/login", "POST", d); await load(); tab = ready() ? "capacity" : "data"; }),
   read: () => { files = [...$("#files").files]; fix = {}; doing(async () => { preview = await send(false); }); },
   rules: d => doing(async () => { await api("/rules", "PUT", { max_week_hours: +d.max_week_hours, overtime_rate: +d.overtime_rate }); await load(); say("Rules saved. Start the agents again to use them."); }),
@@ -232,7 +282,8 @@ const FORMS = {
   ask: () => question($("#question").value.trim()),
 };
 const DO = {
-  switch: () => { form = form === "signup" ? "login" : "signup"; draw(); },
+  switch: () => { form = guest ? "login" : form === "signup" ? "login" : "signup"; leave(); draw(); }, read: () => { guest = true; location.hash = "about"; draw(); scrollTo({ top: 0 }); },
+  start: () => { if (S.me) tab = "data"; else { form = "signup"; leave(); } draw(); scrollTo({ top: 0 }); },
   demo: () => doing(async () => { await api("/demo", "POST"); await load(); tab = ready() ? "capacity" : "data"; }),
   logout: () => { doing(async () => { await api("/logout", "POST"); reset(); S = { me: null }; form = "login"; }); },
   keep: () => { S = { me: null }; form = "signup"; draw(); },
@@ -242,6 +293,7 @@ const DO = {
   wipe: () => { if (confirm("Delete all employees, work, attendance and plans of this company? This cannot be undone.")) doing(async () => { await api("/data", "DELETE"); reset(); await load(); say("All data deleted."); }); },
   run: () => doing(async () => { await api("/run", "POST"); view = openPlan = null; await load(); }),
 };
+function leave() { guest = false; history.replaceState(null, "", "/"); }
 function reset() { preview = list = cell = view = openPlan = null; files = []; talk = []; }
 const execute = async id => { await api(`/plans/${id}/execute`, "POST"); openPlan = +id; view = +id; await load(); };
 document.addEventListener("submit", e => { const f = e.target.dataset.form; if (f) { e.preventDefault(); FORMS[f](Object.fromEntries(new FormData(e.target))); } });
