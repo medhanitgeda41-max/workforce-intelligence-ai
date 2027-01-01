@@ -31,7 +31,7 @@ def _secret() -> str:
 
 
 def issue(role: str) -> dict:
-    name = {"viewer": "Judge (view only)", "manager": "Judge (manager)", "admin": "Administrator"}[role]
+    name = {"viewer": "Judge (view only)", "manager": "Demo user", "admin": "Administrator"}[role]
     now = int(time.time())
     return {"token": jwt.encode({"sub": name, "role": role, "iat": now, "exp": now + 8 * 3600}, _secret(), "HS256"), "name": name, "role": role}
 

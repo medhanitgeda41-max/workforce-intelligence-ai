@@ -19,6 +19,12 @@ Ten LangGraph agents find a staffing problem, work out why it happened, calculat
 Open **Upload Company Data**, choose an .xlsx file, check how its headings were recognised, and load it. The ten agents then work on that
 company. Try the sample hotel, whose headings ("Staff No.", "Crew", "Shft", "رقم الموظف") are deliberately messy. Use invented or approved data only: the public demo is shared.
 
+
+## Attendance photo
+
+Open **Attendance Photo**, choose a team and date, and add a photo or press **Use a sample sheet**. The app compares the sheet's date with the
+calendar, and registers new employees after you have checked the names. The demo login can use every function, including the rules.
+
 ## What is where
 
 | Folder | Contents |

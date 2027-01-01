@@ -42,7 +42,8 @@ def test_roles(client, waiting):
     assert "name" not in client.get("/workforce", headers=viewer).json()["employees"][0]
     assert "name" not in client.get(f"/plans/{req['recommended_plan_id']}", headers=viewer).json()["changes"][0]
     assert client.post("/auth/sign-in", json={"role": "admin", "code": "wrong"}).status_code == 401
-    assert client.put("/settings/rules/max_ot_day", json={"value": 1}, headers=head(client, "manager")).status_code == 403
+    assert client.put("/settings/rules/max_ot_day", json={"value": 1}, headers=viewer).status_code == 403
+    assert client.put("/settings/rules/max_ot_day", json={"value": 1}, headers=head(client, "manager")).status_code == 200          # the demo user may do everything
     admin = head(client, "admin", "test-admin-code")
     assert client.put("/settings/rules/max_ot_day", json={"value": 99}, headers=admin).status_code == 422
     assert client.put("/settings/rules/max_ot_day", json={"value": 1}, headers=admin).status_code == 200

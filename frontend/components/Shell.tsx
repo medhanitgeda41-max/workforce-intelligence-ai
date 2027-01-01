@@ -9,7 +9,7 @@ const NAV: [string, [string, string][]][] = [
   ["The week", [["/", "Executive Overview"], ["/workforce", "Workforce Intelligence"], ["/departments", "Departments and Teams"], ["/skills", "Skills and Capabilities"], ["/workload", "Workload and Productivity"], ["/forecast", "Demand Forecasting"]]],
   ["Decisions", [["/plans", "AI Workforce Plans"], ["/approvals", "Approval Centre"]]],
   ["Behind the decision", [["/activity", "Agent Activity"], ["/evidence", "Evidence Graph"], ["/history", "Execution History"]]],
-  ["Run it", [["/demo", "Demonstration Centre"], ["/company", "Upload Company Data"], ["/settings", "Settings"]]]];
+  ["Run it", [["/demo", "Demonstration Centre"], ["/company", "Upload Company Data"], ["/attendance", "Attendance Photo"], ["/settings", "Settings"]]]];
 
 export default function Shell({ children }: { children: ReactNode }) {
   const [s, set] = useState<Session | null | undefined>(undefined);
@@ -45,7 +45,6 @@ function SignIn() {
   const [slow, setSlow] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [admin, setAdmin] = useState(false);
   const [code, setCode] = useState("");
   useEffect(() => {
     let live = true; const t = setTimeout(() => setSlow(true), 3000);
@@ -53,7 +52,7 @@ function SignIn() {
     return () => { live = false; clearTimeout(t); };
   }, []);
   const go = async (role: string) => { setBusy(true); setError(null); try { setSession(await api("/auth/sign-in", { method: "POST", body: { role, code } })); } catch (e) { setError((e as Error).message); setBusy(false); } };
-  const needCode = admin || opt?.needs_code;
+  const needCode = opt?.needs_code;
   return <main className="grid min-h-screen lg:grid-cols-[1.1fr_1fr]">
     <div className="flex flex-col justify-between gap-10 bg-board p-8 text-white sm:p-14">
       <p className="text-[17px] font-semibold" style={{ fontStretch: "112%" }}>Workforce Intelligence AI</p>
@@ -63,12 +62,10 @@ function SignIn() {
       <p className="text-[14px] text-[#a5c9c2]">Demonstration with a fictional organisation and simulated people.</p>
     </div>
     <div className="flex items-center bg-white p-8 sm:p-14"><div className="w-full max-w-sm"><h2 className="!text-[22px]">Enter the demonstration</h2>
-      {!opt ? <p role="status" className="mt-4 text-soft">{slow ? "The server is waking up. This can take about a minute." : "Connecting…"}</p> : <form className="mt-5 space-y-3" onSubmit={e => { e.preventDefault(); void go(admin ? "admin" : "manager"); }}>
-        {needCode && <label className="block"><span className="mb-1 block text-[14px]">{admin ? "Administrator access code" : "Judge access code"}</span><input className="field w-full" type="password" autoComplete="off" value={code} onChange={e => setCode(e.target.value)} /></label>}
-        <button className="btn btn-main w-full" disabled={busy || (needCode && !code)}>{admin ? "Enter as administrator" : "Enter as manager"}</button>
-        {!admin && <button type="button" className="btn btn-line w-full" disabled={busy || (needCode && !code)} onClick={() => go("viewer")}>Enter to look only</button>}
-        <p className="text-[14px] text-soft">{admin ? "Administrators can also change the operating rules." : "Managers can run the agents and approve plans. People who only look see anonymous employee codes."}</p>
-        {opt.admin && <button type="button" className="text-[14px] underline underline-offset-2" onClick={() => { setAdmin(!admin); setCode(""); }}>{admin ? "Back to judge entry" : "Administrator sign-in"}</button>}
+      {!opt ? <p role="status" className="mt-4 text-soft">{slow ? "The server was asleep and is waking up. This can take up to a minute the first time; after that it is quick." : "Connecting…"}</p> : <form className="mt-5 space-y-3" onSubmit={e => { e.preventDefault(); void go("manager"); }}>
+        {needCode && <label className="block"><span className="mb-1 block text-[14px]">Access code</span><input className="field w-full" type="password" autoComplete="off" value={code} onChange={e => setCode(e.target.value)} /></label>}
+        <button className="btn btn-main w-full" disabled={busy || (needCode && !code)}>Enter the demo</button>
+        <p className="text-[14px] text-soft">You can do everything a real manager can: upload files and photos, run the agents, approve plans and change the rules.</p>
       </form>}
       {error && <p role="alert" className="mt-4 rounded bg-badwash p-3 text-bad">{error}</p>}</div></div>
   </main>;

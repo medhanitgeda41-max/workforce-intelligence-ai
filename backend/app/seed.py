@@ -37,7 +37,7 @@ ASSUMPTIONS = [
 TITLES = {1: "Customer enquiry", 2: "Service ticket", 3: "Dispatch request", 4: "Vehicle booking", 5: "Repair order",
           6: "Site visit", 7: "Document batch", 8: "Office request", 9: "Field job", 10: "System ticket",
           11: "Invoice batch", 12: "Purchase file"}
-TABLES = """learning_outcomes verification_records execution_records approval_decisions approval_requests
+TABLES = """attendance_records attendance_sheets learning_outcomes verification_records execution_records approval_decisions approval_requests
  risk_assessments plan_assignments workforce_plans demand_forecasts workforce_alerts evidence_records tool_calls
  agent_runs run_transitions workflow_runs absence_records overtime_records productivity_records workload_records
  task_requirements tasks staffing_requirements shift_assignments availability shifts team_requirements

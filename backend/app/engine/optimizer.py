@@ -11,8 +11,6 @@ from __future__ import annotations
 from collections import defaultdict
 
 import numpy as np
-from scipy.optimize import Bounds, LinearConstraint, milp
-from scipy.sparse import lil_matrix
 
 from .metrics import SHIFT_HOURS, balance_index, ceil_staff, coverage, simulate_days, skill_match
 
@@ -56,6 +54,8 @@ def candidates(c, targets, limits):
 
 
 def solve(c: dict, kind: str, targets: list[int], enforce: set[str], limits: dict | None = None) -> dict:
+    from scipy.optimize import Bounds, LinearConstraint, milp         # loaded on first use: it is slow to import
+    from scipy.sparse import lil_matrix
     limits, R = limits or {}, c["rules"]
     cand, gaps, spare = candidates(c, set(targets), limits)
     if not cand:

@@ -5,15 +5,13 @@ are left out, and the company's staff numbers are replaced by new codes (EMP-001
 this deployment is a shared public demo.
 """
 from __future__ import annotations
+import csv
 import io
 import zipfile
 from collections import Counter, defaultdict
 from datetime import date, timedelta
 
 import numpy as np
-from openpyxl import Workbook, load_workbook
-from openpyxl.styles import Alignment, Font, PatternFill
-from openpyxl.utils import get_column_letter
 
 from . import aliases as A, db, llm, seed
 from .world import P, START_HOUR
@@ -27,7 +25,57 @@ class BadFile(ValueError):
 
 
 # ---------------------------------------------------------------- reading
-def read_sheets(data: bytes) -> list[dict]:
+def read_csv(data: bytes, name: str) -> list[dict]:
+    for enc in ("utf-8-sig", "cp1256" if b"\xc7" in data else "cp1252"):
+        try:
+            text = data.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    else:
+        raise BadFile(f"'{name}' is not a readable CSV file. Save it as CSV UTF-8 and try again.")
+    try:
+        dialect = csv.Sniffer().sniff(text[:4000], ",;\t|")
+    except csv.Error:
+        dialect = csv.excel
+    return [[c.strip() for c in r] for r in csv.reader(io.StringIO(text), dialect)]
+
+
+def read_sheets(data: bytes | list[tuple[str, bytes]]) -> list[dict]:
+    """One Excel file, or several Excel and CSV files that together describe one company."""
+    files = [("file.xlsx", data)] if isinstance(data, bytes) else data
+    if sum(len(b) for _, b in files) > MAX_BYTES:
+        raise BadFile("The files are larger than 4 MB together. Send fewer weeks of history.")
+    out: list[dict] = []
+    for name, raw in files:
+        if name.lower().endswith((".csv", ".tsv", ".txt")):
+            rows = read_csv(raw, name)
+            if len(rows) > MAX_ROWS:
+                raise BadFile(f"'{name}' has more than {MAX_ROWS:,} rows.")
+            new = [t for t in [_table(name.rsplit(".", 1)[0][:60], rows)] if t]
+        else:
+            new = _read_excel(raw)
+        for t in new:
+            while t["name"] in {o["name"] for o in out}:
+                t["name"] += " (2)"
+            out.append(t)
+    if not out:
+        raise BadFile("No table was found in this file.")
+    return out[:15]
+
+
+def _table(title: str, rows: list[list]) -> dict | None:
+    # The heading row is the fullest of the first rows, so a title above the table does no harm.
+    head = max(range(min(10, len(rows))), key=lambda i: (sum(isinstance(c, str) and bool(c.strip()) for c in rows[i]), -i), default=None)
+    if head is None or sum(not A.blank(c) for c in rows[head]) < 2:
+        return None
+    cols = [j for j, c in enumerate(rows[head]) if not A.blank(c)]
+    body = [(head + 2 + k, [r[j] if j < len(r) else None for j in cols]) for k, r in enumerate(rows[head + 1:]) if any(not A.blank(c) for c in r)]
+    return {"name": title, "headers": [str(rows[head][j]).strip()[:80] for j in cols], "rows": body}
+
+
+def _read_excel(data: bytes) -> list[dict]:
+    from openpyxl import load_workbook             # loaded on first use: it is slow to import
     if len(data) > MAX_BYTES:
         raise BadFile("The file is larger than 4 MB. Send fewer weeks of history.")
     try:
@@ -46,15 +94,8 @@ def read_sheets(data: bytes) -> list[dict]:
             if i > MAX_ROWS:
                 raise BadFile(f"The sheet '{ws.title}' has more than {MAX_ROWS:,} rows.")
             rows.append(list(r))
-        # The heading row is the fullest of the first rows, so a title above the table does no harm.
-        head = max(range(min(10, len(rows))), key=lambda i: (sum(isinstance(c, str) and bool(c.strip()) for c in rows[i]), -i), default=None)
-        if head is None or sum(not A.blank(c) for c in rows[head]) < 2:
-            continue
-        cols = [j for j, c in enumerate(rows[head]) if not A.blank(c)]
-        body = [(head + 2 + k, [r[j] if j < len(r) else None for j in cols]) for k, r in enumerate(rows[head + 1:]) if any(not A.blank(c) for c in r)]
-        out.append({"name": ws.title, "headers": [str(rows[head][j]).strip()[:80] for j in cols], "rows": body})
-    if not out:
-        raise BadFile("No table was found in this file.")
+        if t := _table(ws.title, rows):
+            out.append(t)
     return out
 
 
@@ -282,7 +323,7 @@ def convert(sheets: list[dict], plan: list[dict]) -> tuple[dict, Problems, dict]
     return data, bad, same
 
 
-def preview(raw: bytes, fixed: dict | None = None) -> dict:
+def preview(raw: bytes | list, fixed: dict | None = None) -> dict:
     sheets = read_sheets(raw)
     plan = recognise(sheets, fixed)
     data, bad, same = convert(sheets, plan)
@@ -299,7 +340,7 @@ def preview(raw: bytes, fixed: dict | None = None) -> dict:
 
 
 # ---------------------------------------------------------------- loading
-def load(raw: bytes, fixed: dict | None, org: str, actor: str) -> dict:
+def load(raw: bytes | list, fixed: dict | None, org: str, actor: str) -> dict:
     sheets = read_sheets(raw)
     plan = recognise(sheets, fixed)
     d, bad, same = convert(sheets, plan)
@@ -410,6 +451,9 @@ def load(raw: bytes, fixed: dict | None, org: str, actor: str) -> dict:
 
 # ---------------------------------------------------------------- template and sample company
 def _book(sheets: list[tuple[str, list[str], list[list], str | None]]) -> bytes:
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
     wb = Workbook()
     wb.remove(wb.active)
     for name, head, rows, note in sheets:

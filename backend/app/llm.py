@@ -10,8 +10,6 @@ import json
 import logging
 import re
 
-import httpx
-
 from .config import settings
 
 log = logging.getLogger("wfi.llm")
@@ -28,6 +26,47 @@ def configured() -> bool:
     return bool(s.llm_provider and s.llm_api_key and _model())
 
 
+class Unavailable(RuntimeError):
+    """The vision model cannot be used right now. The message is written for the user."""
+
+
+def vision_model() -> str:
+    s = settings()
+    return s.llm_vision_model or ("qwen/qwen3.8-27b" if s.llm_provider == "groq" else _model())
+
+
+def read_image(prompt: str, b64: str, kind: str) -> dict:
+    """Ask a vision model to copy what is in a photo. Callers must treat the answer as unchecked input."""
+    import httpx
+    s = settings()
+    if not (s.llm_provider and s.llm_api_key and vision_model()):
+        raise Unavailable("Reading photos needs an AI key, and none is set on the server.")
+    base, model = (s.llm_base_url or DEFAULTS.get(s.llm_provider, ("", ""))[0]).rstrip("/"), vision_model()
+    try:
+        if s.llm_provider == "anthropic":
+            r = httpx.post(f"{base}/messages", timeout=60, headers={"x-api-key": s.llm_api_key, "anthropic-version": "2023-06-01"},
+                           json={"model": model, "max_tokens": 4500, "messages": [{"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": kind, "data": b64}}, {"type": "text", "text": prompt}]}]})
+            r.raise_for_status()
+            out = "".join(b.get("text", "") for b in r.json()["content"])
+        else:
+            r = httpx.post(f"{base}/chat/completions", timeout=60, headers={"Authorization": f"Bearer {s.llm_api_key}"},
+                           json={"model": model, "max_completion_tokens": 4500, "temperature": 0, "response_format": {"type": "json_object"}, **({"reasoning_effort": "none"} if "qwen3" in model else {}),
+                                 "messages": [{"role": "user", "content": [{"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": f"data:{kind};base64,{b64}"}}]}]})
+            r.raise_for_status()
+            out = r.json()["choices"][0]["message"]["content"]
+        return json.loads(re.search(r"\{.*\}", out or "", re.S).group(0))
+    except httpx.HTTPStatusError as e:
+        log.warning("vision model refused: %s %s", e.response.status_code, e.response.text[:300])
+        if e.response.status_code == 429:
+            raise Unavailable("The free AI limit is used up for now. Wait a minute and try again.") from None
+        raise Unavailable("The AI could not read this photo. Try a smaller or clearer one.") from None
+    except httpx.HTTPError as e:
+        log.warning("vision model unreachable: %s", type(e).__name__)
+        raise Unavailable("The AI did not answer. Try again.") from None
+    except (AttributeError, KeyError, ValueError, TypeError):
+        raise Unavailable("The AI's answer was incomplete. The sheet may be too long: photograph half of it at a time.") from None
+
+
 def _model() -> str:
     s = settings()
     return s.llm_model or DEFAULTS.get(s.llm_provider, ("", ""))[1]
@@ -38,6 +77,7 @@ def mode() -> str:
 
 
 def _call(prompt: str) -> dict:
+    import httpx
     s = settings()
     base = (s.llm_base_url or DEFAULTS.get(s.llm_provider, ("", ""))[0]).rstrip("/")
     if s.llm_provider == "anthropic":

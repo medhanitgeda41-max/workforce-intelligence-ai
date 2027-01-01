@@ -54,7 +54,9 @@ class GraphStore:
         self.pid = settings().graph_project_id
         self.backend = backend
         self.error: str | None = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._gate, self._dirty, self._busy, self._wipe = threading.Lock(), False, False, False
+        self.background = backend is None         # a live Neo4j is fed by a thread, so no request waits for it
         self._prepared = backend is not None
         if backend is None and settings().neo4j_uri:
             from neo4j import GraphDatabase
@@ -83,7 +85,32 @@ class GraphStore:
         else:
             with db.tx() as c:
                 go(c)
+            self._push()
+
+    def _push(self):
+        """Send new rows to Neo4j, in the background when it is a live server."""
+        if not self.backend:
+            return
+        if not self.background:
             self.sync()
+            return
+        with self._gate:
+            self._dirty = True
+            if not self._busy:
+                self._busy = True
+                threading.Thread(target=self._work, name="neo4j-sync", daemon=True).start()
+
+    def _work(self):
+        while True:
+            with self._gate:
+                if not self._dirty:
+                    self._busy = False
+                    return
+                self._dirty = False
+            try:
+                self.sync()
+            except Exception:
+                log.exception("Neo4j sync stopped")
 
     def sync(self) -> dict:
         """Push unsynced rows to Neo4j. Safe to repeat: every write is a MERGE."""
@@ -91,6 +118,9 @@ class GraphStore:
             return {"synced": False, "reason": "Neo4j is not configured"}
         with self._lock:
             try:
+                if self._wipe:
+                    self._clear_remote()
+                    self._wipe = False
                 if not self._prepared:
                     self.backend.prepare()
                     self._prepared = True
@@ -155,8 +185,8 @@ class GraphStore:
             c.execute("DELETE FROM graph_edges WHERE project_id=%s AND type='EMPLOYEE_ASSIGNED_TO'", (p,))
             edges("EMPLOYEE_ASSIGNED_TO", "SELECT 'employee:'||employee_id src,'shift:'||shift_id dst FROM shift_assignments "
                                           "WHERE work_date>=(SELECT anchor_date FROM demo_state)")
-        self._clear_remote()
-        self.sync()
+        self._wipe = True
+        self._push()
 
     def _clear_remote(self):
         """Remove only this demo project's nodes from Neo4j, then mark the outbox for a full resend."""
@@ -173,6 +203,8 @@ class GraphStore:
     # ---- reads ----
     def neighbourhood(self, uids: list[str], depth: int = 1, limit: int = 160) -> dict:
         """Nodes and edges within `depth` steps, always restricted to this project."""
+        if self.background:
+            self.sync()                                     # show what was just written
         use_neo = bool(self.backend) and not self.error
         try:
             return self._walk(uids, depth, limit, use_neo)

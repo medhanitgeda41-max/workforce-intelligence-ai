@@ -2,39 +2,66 @@
 import base64
 import binascii
 import logging
+import threading
 from contextlib import asynccontextmanager
-from datetime import timedelta
-from typing import Literal
+from datetime import date, timedelta
+from typing import TYPE_CHECKING, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from . import agents, auth, context, db, imports, llm, seed, tools
+from . import attendance, auth, context, db, imports, llm, seed, tools
 from .auth import User, current, need, throttle
 from .config import settings
 from .engine import optimizer as opt
 from .graph_store import graph
-from .workflow import Conflict, Runner
+from .schemas import Conflict
+
+if TYPE_CHECKING:
+    from .workflow import Runner
 
 logging.basicConfig(level="INFO", format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logging.getLogger("neo4j").setLevel("ERROR")
 log = logging.getLogger("wfi.api")
-runner: Runner | None = None
+runner: "Runner | None" = None
+_loading = threading.Lock()
+
+
+def engine() -> "Runner":
+    """The agent workflow. Its libraries are slow to load, so the site opens first and they follow."""
+    global runner
+    with _loading:
+        if runner is None:
+            from .workflow import Runner
+            r = Runner()
+            r.recover()
+            runner = r
+    return runner
+
+
+def warm_up(stop: threading.Event):
+    if stop.wait(12):                            # let the first page load on a small server
+        return
+    try:
+        engine()
+        import scipy.optimize, scipy.sparse       # noqa: E401,F401  the planner needs them in the first run
+        graph().sync()
+    except Exception:
+        log.exception("warm-up failed; the workflow will load when it is first used")
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    global runner
     settings().check()
     db.migrate()
     if not db.one("SELECT 1 FROM demo_state"):
         seed.reset("system:first-start")
-    runner = Runner()
-    runner.recover()
-    graph().sync()
+    stop = threading.Event()
+    threading.Thread(target=warm_up, args=(stop,), name="warm-up", daemon=True).start()
     yield
+    stop.set()
     db.close()
 
 
@@ -59,6 +86,11 @@ app.add_middleware(CORSMiddleware, allow_origins=settings().origins, allow_metho
 @app.exception_handler(seed.Busy)
 async def conflict(_: Request, e: Exception):
     return JSONResponse({"detail": str(e)}, 409)
+
+
+def agent_list() -> dict:
+    from .agents import AGENTS
+    return AGENTS
 
 
 # ---------------------------------------------------------------- health and sign-in
@@ -214,7 +246,7 @@ class Start(BaseModel):
 
 @app.post("/runs", tags=["workflow"], status_code=202, dependencies=[Depends(throttle("run", 20, 60))])
 def start_run(b: Start, u: User = Depends(need("manager"))):
-    return {"run_id": runner.start(u.actor, b.fault_drill)}
+    return {"run_id": engine().start(u.actor, b.fault_drill)}
 
 
 def plans_of(run_id: str, everything=False):
@@ -237,7 +269,7 @@ def run_detail(run_id: str, _: User = Depends(current)):
 
 @app.post("/runs/{run_id}/resume", tags=["workflow"], status_code=202)
 def resume(run_id: str, u: User = Depends(need("manager"))):
-    runner.resume(run_id, u.actor)
+    engine().resume(run_id, u.actor)
     return {"run_id": run_id}
 
 
@@ -271,7 +303,7 @@ class Decide(BaseModel):
 
 @app.post("/approvals/{request_id}/decision", tags=["approval"], status_code=202)
 def decide(request_id: str, b: Decide, u: User = Depends(need("manager"))):
-    return runner.decide(request_id=request_id, decision=b.decision, plan_id=b.plan_id, note=b.note, limits=b.limits.model_dump(), decided_by=u.actor, role=u.role)
+    return engine().decide(request_id=request_id, decision=b.decision, plan_id=b.plan_id, note=b.note, limits=b.limits.model_dump(), decided_by=u.actor, role=u.role)
 
 
 @app.get("/evidence", tags=["evidence"])
@@ -287,6 +319,7 @@ SOURCES = {"workload_records": "SELECT w.id,t.name team,work_date,demand_hours,c
            "absence_records": "SELECT a.id,e.code employee,start_date,end_date,source FROM absence_records a JOIN employees e ON e.id=a.employee_id WHERE a.id=ANY(%s) ORDER BY a.id",
            "tasks": "SELECT id,code,title,priority,difficulty,est_hours,status,due_on,source FROM tasks WHERE id=ANY(%s) ORDER BY id",
            "employees": "SELECT e.id,e.code,job_role,t.name team FROM employees e JOIN teams t ON t.id=e.team_id WHERE e.id=ANY(%s) ORDER BY e.id",
+           "attendance_records": "SELECT r.id,e.code employee,s.work_date,r.status,r.time_in,r.time_out FROM attendance_records r JOIN employees e ON e.id=r.employee_id JOIN attendance_sheets s ON s.id=r.sheet_id WHERE r.id=ANY(%s) ORDER BY r.id",
            "plan_assignments": "SELECT p.id,e.code employee,action,work_date,from_shift_id,to_shift_id,task_id FROM plan_assignments p JOIN employees e ON e.id=p.employee_id WHERE p.id=ANY(%s) ORDER BY p.id"}
 
 
@@ -335,7 +368,7 @@ def audit(_: User = Depends(need("manager"))):
 def get_settings(_: User = Depends(current)):
     return {"rules": db.q("SELECT key,label,value::float,unit,min_value::float,max_value::float FROM operating_rules ORDER BY key"),
             "assumptions": db.q("SELECT key,label,value::float,version,updated_by,updated_at FROM planning_assumptions ORDER BY key"),
-            "graph": graph().status(), "reasoning": llm.mode(), "agents": [{"name": k, "responsibility": v, "tools": sorted(tools.ALLOWED[k])} for k, v in agents.AGENTS.items()]}
+            "graph": graph().status(), "reasoning": llm.mode(), "agents": [{"name": k, "responsibility": v, "tools": sorted(tools.ALLOWED[k])} for k, v in agent_list().items()]}
 
 
 class RuleIn(BaseModel):
@@ -343,7 +376,7 @@ class RuleIn(BaseModel):
 
 
 @app.put("/settings/rules/{key}", tags=["governance"])
-def set_rule(key: str, b: RuleIn, u: User = Depends(need("admin"))):
+def set_rule(key: str, b: RuleIn, u: User = Depends(need("manager"))):
     with db.tx() as c:
         seed.lock_free(c)
         r = c.execute("SELECT value::float v,min_value::float lo,max_value::float hi FROM operating_rules WHERE key=%s FOR UPDATE", (key,)).fetchone()
@@ -374,8 +407,14 @@ def demo_crisis(u: User = Depends(need("manager"))):
 
 
 # ---------------------------------------------------------------- upload a company
+class OneFile(BaseModel):
+    name: str = Field(max_length=120)
+    file: str = Field(max_length=5_600_000)
+
+
 class Upload(BaseModel):
-    file: str = Field(max_length=5_600_000)                 # base64, about 4 MB
+    file: str = Field("", max_length=5_600_000)             # base64, about 4 MB
+    files: list[OneFile] = Field(default_factory=list, max_length=10)   # or several Excel and CSV files
     choices: dict[str, dict] = Field(default_factory=dict)    # a person's corrections, per sheet
 
 
@@ -384,13 +423,16 @@ class Load(Upload):
     confirmed: bool                                           # "invented data, or I may use it here"
 
 
-def decode(b: Upload) -> bytes:
+def decode(b: Upload) -> bytes | list[tuple[str, bytes]]:
     try:
+        if b.files:
+            return [(f.name, base64.b64decode(f.file, validate=True)) for f in b.files]
         return base64.b64decode(b.file, validate=True)
     except binascii.Error:
         raise HTTPException(422, "The file did not arrive in one piece. Try again.")
 
 
+@app.exception_handler(attendance.BadPhoto)
 @app.exception_handler(imports.BadFile)
 async def bad_file(_: Request, e: Exception):
     return JSONResponse({"detail": str(e)}, 422)
@@ -413,3 +455,26 @@ def company_load(b: Load, u: User = Depends(need("manager"))):
     if not b.confirmed:
         raise HTTPException(422, "Confirm that this data may be used in a shared demonstration")
     return imports.load(decode(b), b.choices, b.organisation.strip(), u.actor)
+
+
+# ---------------------------------------------------------------- attendance photo
+class Photo(BaseModel):
+    image: str = Field(max_length=5_600_000)                # base64, about 4 MB
+    team_id: int
+    calendar_date: date
+
+
+@app.get("/attendance", tags=["attendance"])
+def attendance_list(u: User = Depends(current)):
+    return {"teams": attendance.teams(), "sheets": attendance.recent(u.role == "viewer"), "can_read": bool(settings().llm_api_key and llm.vision_model())}
+
+
+@app.post("/attendance/read", tags=["attendance"], dependencies=[Depends(throttle("photo", 6, 60))])
+def attendance_read(b: Photo, _: User = Depends(need("manager"))):
+    """Read a photo and compare its date and department. Nothing is stored."""
+    return attendance.read(b.image, b.team_id, b.calendar_date)
+
+
+@app.post("/attendance/save", tags=["attendance"], dependencies=[Depends(throttle("save", 20, 60))])
+def attendance_save(b: attendance.Sheet, u: User = Depends(need("manager"))):
+    return attendance.save(b, u.actor)

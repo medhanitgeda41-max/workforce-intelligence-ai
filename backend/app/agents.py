@@ -6,6 +6,7 @@ let the LLM word (or choose between) things -> return a validated report.
 import logging
 import time
 import uuid
+from datetime import date
 
 from langgraph.errors import GraphInterrupt
 from langgraph.types import interrupt
@@ -151,6 +152,12 @@ def monitor(ctx: Ctx, s: WorkflowState):
     ctx.tool("get_workforce_overview")
     staffing = ctx.tool("get_department_staffing")
     backlog, ot = ctx.tool("get_task_backlog"), ctx.tool("calculate_overtime")
+    seen = []
+    for t in ctx.tool("get_attendance"):
+        said = f"{t['team']} attendance on {date.fromisoformat(t['date']):%d %B}: {t['present']} of {count(t['listed'])} on the sheet came to work"
+        e = ctx.evidence("attendance", "attendance_records", t["record_ids"], "Attendance sheet read from a photo and checked by a person", said, "count of present and late / everyone on the sheet",
+                         {"present": t["present"], "listed": t["listed"]}, {"team_id": t["team_id"]}, "medium")
+        seen.append(Finding(statement=said, evidence_ids=[e]))
     short = [t for t in staffing if t["coverage"] < limit]
     spare = [t for t in staffing if t["utilisation"] < 75]
     if not short:
@@ -159,7 +166,7 @@ def monitor(ctx: Ctx, s: WorkflowState):
                           f"Lowest team coverage is {low['coverage']}% ({low['team']})", "sum of min(needed, rostered) / sum of needed, per team", {t["team"]: t["coverage"] for t in staffing})
         text = f"No action needed. The lowest team coverage next week is {low['coverage']}%, above the {limit:.0f}% alert level."
         db.q("UPDATE workflow_runs SET headline=%s WHERE id=%s", (text, s.run_id))
-        rep = ctx.report([Finding(statement=text, evidence_ids=[ev])], .9, "Based on last week's demand; a sudden change would not show yet.", "Say briefly that no intervention is needed.",
+        rep = ctx.report([Finding(statement=text, evidence_ids=[ev]), *seen], .9, "Based on last week's demand; a sudden change would not show yet.", "Say briefly that no intervention is needed.",
                          [], text)
         return {"issue": False, "monitoring": rep, "_next": "Stop: no problem found"}
     ids = [t["team_id"] for t in short]
@@ -189,6 +196,7 @@ def monitor(ctx: Ctx, s: WorkflowState):
         findings.append(Finding(statement=f"{names(t['team'] for t in spare)} can lend people: expected use is {names(str(t['utilisation']) + '%' for t in spare)} of capacity", evidence_ids=[e]))
         ev["spare"] = [e]
         ctx.support(ids, [e])
+    findings += seen
     text = f"{names(t['team'] for t in short)} {are(short)} short of staff next week while {names(t['team'] for t in spare)} {'has' if len(spare) == 1 else 'have'} room to help." if spare else f"{names(t['team'] for t in short)} {are(short)} short of staff next week."
     db.q("UPDATE workflow_runs SET headline=%s WHERE id=%s", (text, s.run_id))
     rep = ctx.report(findings, .92, "Uses last week's demand; the forecast agent refines it.", "Describe the workforce situation for a manager in plain words.",

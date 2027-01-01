@@ -37,3 +37,13 @@ Errors are `{"detail": "..."}`: 401 not signed in, 403 role too low, 409 conflic
 | `POST /company/load` | manager | Replace the loaded organisation, with the person's corrections in `choices` |
 
 `POST /demo/reset` brings back the built-in Dubai Operations Group.
+
+Uploads accept one file (`file`) or up to ten Excel and CSV files (`files: [{name, file}]`), each base64.
+
+## Attendance photo
+
+| Method and path | Role | Purpose |
+|---|---|---|
+| `GET /attendance` | any | Teams and saved sheets. Viewers never see names |
+| `POST /attendance/read` | manager | Read a JPG, PNG or WebP photo, compare its date and department. Stores nothing |
+| `POST /attendance/save` | manager | After a person has checked it: store the attendance and register new people |

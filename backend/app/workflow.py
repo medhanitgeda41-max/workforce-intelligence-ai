@@ -10,7 +10,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, RetryPolicy
 
 from . import agents as A, db, llm, tools
-from .schemas import WorkflowState
+from .schemas import Conflict, WorkflowState
 
 log = logging.getLogger("wfi.workflow")
 TERMINAL = ("COMPLETED", "REJECTED", "FAILED", "REQUIRES_INTERVENTION")
@@ -55,10 +55,6 @@ def build(checkpointer=None):
     for n in ("learn", "intervene", "close"):
         g.add_edge(n, END)
     return g.compile(checkpointer=checkpointer)
-
-
-class Conflict(RuntimeError):
-    pass
 
 
 class Runner:

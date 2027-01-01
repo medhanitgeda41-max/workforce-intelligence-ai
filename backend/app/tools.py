@@ -120,7 +120,7 @@ def tool(name: str, model: type[BaseModel]):
 
 
 READ = {"get_workforce_overview", "get_employee_availability", "get_employee_skills", "get_department_staffing", "get_shift_assignments",
-        "get_task_backlog", "get_productivity_metrics", "calculate_overtime", "calculate_workload_balance", "query_evidence_graph"}
+        "get_task_backlog", "get_productivity_metrics", "calculate_overtime", "calculate_workload_balance", "get_attendance", "query_evidence_graph"}
 ALLOWED = {
     "Workforce Monitoring": READ | {"create_workforce_alert"},
     "Skills and Capability": READ, "Productivity and Workload": READ,
@@ -170,6 +170,20 @@ def get_workforce_overview(_: Empty):
     data = {"employees": n, "available": n - away, "away": away, "coverage": m["coverage_overall"], "balance_index": m["balance_index"],
             "projected_overtime": m["overtime_hours"], "tasks": tasks, "per_team": m["per_team"], "week_start": c["anchor"]}
     return data, f"{n} employees, {m['coverage_overall']}% of needed shifts covered next week", n + len(c["slots"])
+
+
+@tool("get_attendance", TeamsIn)
+def get_attendance(a: TeamsIn):
+    """The newest saved attendance sheet of each team. Counts only: no one is named or rated."""
+    rows = db.q("SELECT DISTINCT ON (s.team_id) s.id,s.team_id,t.name team,s.work_date FROM attendance_sheets s JOIN teams t ON t.id=s.team_id "
+                "WHERE %s::int[]='{}' OR s.team_id=ANY(%s) ORDER BY s.team_id,s.work_date DESC", (a.team_ids, a.team_ids))
+    rec = db.q("SELECT id,sheet_id,status FROM attendance_records WHERE sheet_id=ANY(%s) ORDER BY id", ([r["id"] for r in rows],))
+    out = []
+    for r in rows:
+        mine = [x for x in rec if x["sheet_id"] == r["id"]]
+        here = sum(x["status"] in ("present", "late") for x in mine)
+        out.append({"team_id": r["team_id"], "team": r["team"], "date": r["work_date"], "listed": len(mine), "present": here, "away": len(mine) - here, "record_ids": [x["id"] for x in mine]})
+    return out, f"{len(out)} attendance sheets read" if out else "No attendance sheet has been saved", len(rec)
 
 
 @tool("get_department_staffing", TeamsIn)

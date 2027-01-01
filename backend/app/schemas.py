@@ -5,6 +5,10 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, Field
 
 
+class Conflict(RuntimeError):
+    """The request does not fit the current state of a run."""
+
+
 class Finding(BaseModel):
     """A conclusion. It cannot exist without at least one stored evidence record."""
     statement: str

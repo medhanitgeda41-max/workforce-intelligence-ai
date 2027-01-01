@@ -52,6 +52,12 @@ export function save(blob: Blob, name: string) {
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 }
 
+/** A photo dropped on another page waits here until the attendance page opens. */
+let waiting: File | null = null;
+export const handOver = (f: File) => { waiting = f; };
+export const pickUp = () => { const f = waiting; waiting = null; return f; };
+export const isPhoto = (f: File) => f.type.startsWith("image/") || /\.(jpe?g|png|webp|heic|heif)$/i.test(f.name);
+
 /** Load data, optionally again every `poll` ms. Keeps the old data on screen while reloading. */
 export function useApi<T = Any>(path: string | null, poll?: number) {
   const [data, setData] = useState<T | null>(null);

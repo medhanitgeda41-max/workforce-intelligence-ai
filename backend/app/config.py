@@ -34,6 +34,7 @@ class Settings(BaseSettings):
     llm_provider: str = ""                    # groq | openai | anthropic | "" (deterministic fallback)
     llm_api_key: str = ""
     llm_model: str = ""
+    llm_vision_model: str = ""                # reads attendance photos; has a default for groq
     llm_base_url: str = ""                    # any OpenAI-compatible endpoint
     llm_timeout_seconds: float = 25
 

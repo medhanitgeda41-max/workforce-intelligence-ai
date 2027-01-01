@@ -91,3 +91,16 @@ spellings are joined ("front-desk", "Frnt Desk"), but numbered or lettered names
 Personal columns (names, phone, passport and similar) are never stored and company staff numbers become new codes. The demo is one shared
 workspace, so it is not suitable for confidential data: a production version needs separate tenants and company sign-in.
 For an uploaded company the "what happened" week continues last week's demand with random noise. It is labelled as simulated.
+
+## Attendance photos
+
+`attendance.py` sends the photo to a vision model (Groq `qwen/qwen3.8-27b`, or `LLM_VISION_MODEL`), which only copies what is written.
+Code then compares the sheet's date with the calendar date, warns when 01/04 can be read two ways or the weekday does not fit, compares the
+department, and matches names to employees. A person checks the list and must accept any difference before saving. The photo is not stored.
+New people get no skills, so the planner cannot move them. The Monitoring agent reads counts from saved sheets through `get_attendance`
+and stores them as evidence; it never names or rates anyone. The model's reading can be wrong, which is why saving needs a person.
+
+## Start-up time
+
+The site answers first; LangGraph, SciPy and the Neo4j sync load in a background thread. Writes to Neo4j also run in the background, so
+no request waits for it. On a free Render plan the server still sleeps when unused, and waking it takes the longest.
