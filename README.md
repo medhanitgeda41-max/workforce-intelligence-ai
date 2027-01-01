@@ -8,7 +8,7 @@ Upload who works where and the daily work. Ten AI agents make a forecast and the
 
 1. **Sign up** with an email and password, or open the demo: the same account without a password, kept in that browser. Every account has its own empty, private company.
 2. **Employees** (one time, then edited): upload the list, or type people in. Add, edit, remove and bring back single people. Past work of at least 35 days is uploaded once too.
-3. **Daily uploads** (every day): attendance as a photo, Excel or CSV, and the hours of work per department. The date and names are compared before anything is saved.
+3. **Daily** (every day): tick the attendance and type the hours of work per department. Extra tasks are typed in and updated as the work goes on. A photo, Excel or CSV file is the other option. The date and names are compared before anything is saved.
 4. **Start the agents.** LangGraph runs two separate graphs:
 
 ```

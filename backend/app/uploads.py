@@ -8,7 +8,7 @@ import io
 import re
 import zipfile
 from collections import defaultdict
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from sqlalchemy import func, select
 
@@ -16,6 +16,11 @@ from . import aliases as A, llm
 from .db import Attendance, Employee, Organisation, Task, WorkDay
 
 MAX_BYTES, MAX_UNPACKED, MAX_ROWS, MAX_PEOPLE, MAX_DEPARTMENTS, MAX_TASKS = 4_000_000, 60_000_000, 40_000, 300, 30, 300
+
+
+def newest() -> date:
+    """The server's clock is UTC. In Dubai the new day starts four hours earlier, so one day more is allowed."""
+    return date.today() + timedelta(days=1)
 
 
 class BadFile(ValueError):
@@ -294,7 +299,7 @@ def put_work(db, org_id, sheets, names, notes) -> dict:
                 found[dep, day] += h
     if not found:
         raise BadFile("No daily work could be read. Each row needs a department, a date and the hours of work.")
-    future = [k for k in found if k[1] > date.today()]
+    future = [k for k in found if k[1] > newest()]
     for k in future:
         del found[k]
     if future:
@@ -475,6 +480,8 @@ def save_attendance(db, org_id: int, calendar: date, accept: bool, department_ok
     """Store the checked list. A person who is not known yet is registered as an employee."""
     if (not department_ok or any(p.date != calendar for p in people)) and not accept:
         raise BadFile("The date or department is different. Tick the box to save it anyway.")
+    if any(p.date > newest() for p in people):
+        raise BadFile("This day has not happened yet.")
     if any(abs((p.date - calendar).days) > 366 for p in people):
         raise BadFile("A date is more than a year away from the calendar date. Check the year.")
     staff = {e.id: e for e in db.scalars(select(Employee).where(Employee.org_id == org_id))}
@@ -587,7 +594,7 @@ def write_employee(db, org_id: int, e: Employee | None, b) -> Employee:
 
 def write_work(db, org_id: int, day: date, hours: dict[str, float]):
     """One day's hours of work per department, typed by hand."""
-    if day > date.today():
+    if day > newest():
         raise BadFile("This day has not happened yet.")
     names = names_in(db, org_id)
     old = {w.department: w for w in db.scalars(select(WorkDay).where(WorkDay.org_id == org_id, WorkDay.day == day))}
@@ -600,3 +607,18 @@ def write_work(db, org_id: int, day: date, hours: dict[str, float]):
         else:
             old[dep] = WorkDay(org_id=org_id, department=dep, day=day, hours=h)
             db.add(old[dep])
+
+
+def write_task(db, org_id: int, t: Task | None, b) -> Task:
+    """A task typed or changed on the page. The manager gives the hours that are left."""
+    dep, title = names_in(db, org_id).find(b.department, False), text(b.title, 160)
+    if not dep or not title:
+        raise BadFile("A task needs a name and one of your departments.")
+    if not t:
+        if db.scalar(select(func.count()).select_from(Task).where(Task.org_id == org_id, Task.status == "open")) >= MAX_TASKS:
+            raise BadFile(f"The limit is {MAX_TASKS} open tasks.")
+        t = Task(org_id=org_id, hours_completed=0, status="open")
+        db.add(t)
+    t.title, t.department, t.required_skill, t.priority = title, dep, head(b.skill), b.priority
+    t.hours_required = t.hours_completed + b.left
+    return t

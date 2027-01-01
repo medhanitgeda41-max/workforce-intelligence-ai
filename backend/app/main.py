@@ -171,7 +171,8 @@ def state(request: Request):
         return {"me": {"name": m.name, "email": m.email, "company": m.company, "demo": m.demo}, "rules": {"max_week_hours": org.max_week_hours, "overtime_rate": org.overtime_rate}, "ai": llm.name(),
                 "counts": {"employees": sum(e.active for e in staff), "work_days": days[0], "work_from": days[1], "work_to": days[2], "tasks": sum(t.status == "open" for t in tasks), "attendance": len(attendance)},
                 "employees": [{"id": e.id, "active": e.active, "name": e.name, "number": e.number, "department": e.department, "team": e.team, "role": e.role, "skills": e.skills, "hours": e.available_hours, "pay": e.hourly_cost, "also": P.split(e.also)} for e in staff],
-                "tasks": [{"id": t.id, "title": t.title, "department": t.department, "skill": t.required_skill, "hours": t.hours_required, "done": t.hours_completed, "priority": t.priority} for t in tasks if t.status == "open"], "work": recent,
+                "tasks": [{"id": t.id, "title": t.title, "department": t.department, "skill": t.required_skill, "hours": t.hours_required, "done": t.hours_completed, "priority": t.priority} for t in tasks if t.status == "open"],
+                "finished": [{"id": t.id, "title": t.title, "department": t.department} for t in tasks if t.status == "completed"][-15:], "work": recent,
                 "picture": P.situation(db, m.org_id), "run": run, "plans": [plan_view(db, m.org_id, p, who, names, gone) for p in plans], "attendance": list(attendance.values())}
 
 
@@ -301,14 +302,46 @@ def add_work(b: WorkForm, m: Me = Depends(me)):
     return {"ok": True}
 
 
-@app.post("/api/tasks/{task_id}/done")
-def finish_task(task_id: int, m: Me = Depends(me)):
+class TaskForm(BaseModel):
+    title: str = Field(min_length=1, max_length=160)
+    department: str = Field(min_length=1, max_length=80)
+    left: float = Field(gt=0, le=20_000)
+    skill: str = Field("", max_length=80)
+    priority: Literal["urgent", "high", "medium", "low"] = "medium"
+
+
+@app.post("/api/tasks")
+def add_task(b: TaskForm, m: Me = Depends(me)):
     with SessionLocal() as db:
         not_busy(db, m)
-        t = mine(db, Task, task_id, m)
-        t.status, t.hours_completed = "completed", t.hours_required
+        U.write_task(db, m.org_id, None, b)
         db.commit()
     return {"ok": True}
+
+
+@app.put("/api/tasks/{task_id}")
+def change_task(task_id: int, b: TaskForm, m: Me = Depends(me)):
+    with SessionLocal() as db:
+        not_busy(db, m)
+        U.write_task(db, m.org_id, mine(db, Task, task_id, m), b)
+        db.commit()
+    return {"ok": True}
+
+
+@app.post("/api/tasks/{task_id}/{what}")
+def mark_task(task_id: int, what: Literal["done", "open", "remove"], m: Me = Depends(me)):
+    with SessionLocal() as db:
+        not_busy(db, m)
+        mine(db, Task, task_id, m).status = {"done": "completed", "open": "open", "remove": "removed"}[what]
+        db.commit()
+    return {"ok": True}
+
+
+@app.get("/api/attendance")
+def attendance_day(day: date, m: Me = Depends(me)):
+    """What is saved for one day: employee -> status."""
+    with SessionLocal() as db:
+        return dict(db.execute(select(Attendance.employee_id, Attendance.status).where(Attendance.org_id == m.org_id, Attendance.day == day)).all())
 
 
 @app.get("/api/attendance/template")

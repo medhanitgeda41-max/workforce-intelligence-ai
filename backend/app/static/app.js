@@ -5,7 +5,7 @@ const num = (v, d = 0) => Number(v).toLocaleString("en", { maximumFractionDigits
 const day = (s, o = { weekday: "short", day: "numeric", month: "short" }) => new Date(s + "T12:00").toLocaleDateString("en-GB", o);
 const today = () => { const d = new Date(); return new Date(d - d.getTimezoneOffset() * 6e4).toISOString().slice(0, 10); };
 const plural = (n, w) => `${num(n)} ${w}${n === 1 ? "" : "s"}`;
-let S = null, FIELDS = null, tab = "about", guest = location.hash === "#about", form = "signup", view = null, cell = null, preview = null, files = [], fix = {}, list = null, talk = [], busy = false, timer = 0, openPlan = null, expect = "", editing = null, workDay = today();
+let S = null, FIELDS = null, tab = "about", guest = location.hash === "#about", form = "signup", view = null, cell = null, preview = null, files = [], fix = {}, list = null, talk = [], busy = false, timer = 0, openPlan = null, expect = "", editing = null, workDay = today(), tickDay = today(), ticks = {}, dirty = false, task = {};
 const find = { text: "", dep: "" };
 const listForm = { calendar: today(), department: "" };
 
@@ -25,7 +25,7 @@ async function api(path, method = "GET", body) {
 }
 function say(text, bad = false) { const t = $("#toast"); t.className = bad ? "bad" : ""; t.textContent = text; clearTimeout(say.t); say.t = setTimeout(() => t.textContent = "", bad ? 7000 : 4000); }
 async function doing(fn) { if (busy) return; busy = true; draw(); try { await fn(); } catch (e) { say(e.message, true); } busy = false; draw(); }
-async function load() { S = await api("/state"); if (S.me) { FIELDS ??= await api("/fields"); follow(); } }
+async function load() { S = await api("/state"); if (S.me) { FIELDS ??= await api("/fields"); if (dirty) S.ticks = {}; else await readTicks(); follow(); } }
 function follow() {
   clearTimeout(timer);
   if (S?.run?.status !== "working") return;
@@ -62,7 +62,7 @@ function tone(x) {
 const inkOn = x => Math.abs(x) > .22 ? "#fff" : "#201d3a";
 
 // ---------------------------------------------------------------- the frame
-const TABS = { about: "About", people: "Employees", daily: "Daily uploads", capacity: "Forecast", agents: "AI agents", ask: "Ask" };
+const TABS = { about: "About", people: "Employees", daily: "Daily", capacity: "Forecast", agents: "AI agents", ask: "Ask" };
 function draw() {
   if (!S) return;
   const keep = document.activeElement?.id, at = keep && document.activeElement.selectionStart, typed = $("#question")?.value, opened = [...document.querySelectorAll("details[data-key][open]")].map(x => x.dataset.key);
@@ -101,8 +101,8 @@ function about() {
   <h3>One time: your employees and past work</h3>
   <p>You upload your employee list once, and the hours of work of at least 35 past days, in Excel or CSV. You see what was understood before anything is saved. Later you add, change or remove single people on the page.</p>
   <h3>Every day: attendance and hours of work</h3>
-  <p>A photo of the paper list is enough, or an Excel file. The app compares the date with the calendar and the names with your employees. After three days it also counts how many people really come to work. The hours of work of the day take a minute to type.</p>
-  ${picture("attendance", 1629, 1256, "Attendance list with names, dates and a status for each person. A green line says that the date is the same as the calendar date.", "The attendance list is checked by a person before it is saved.")}
+  <p>The page shows today and all your people. Tick who came to work, or upload a photo of the paper list instead. Then the app compares the date with the calendar and the names with your employees. After three days it also counts how many people really come to work. The hours of work of the day take a minute to type.</p>
+  ${picture("attendance", 1629, 1371, "Today's date and a list of employees. Each person has four buttons: present, late, absent and leave.", "Attendance takes a few clicks: tick everyone, then change the few who are late or absent.")}
   <h3>The app predicts next week</h3>
   <p>Each weekday has its own pattern, and the app combines it with the recent level of work. The app tests its methods on your own past weeks, uses the best one, and shows you how far off it was.</p>
   ${picture("forecast", 1629, 711, "Line of daily work hours for four weeks, followed by the forecast for the next seven days with a shaded range.", "Four weeks of past work in dark, the next seven days in purple. The shaded area is the likely range.")}
@@ -132,8 +132,10 @@ function about() {
 }
 
 // ---------------------------------------------------------------- uploading files, used on both pages
+const COLUMNS = { employees: [["Name", "Department"], ["Employee ID", "Job role", "Skills", "Weekly hours", "Hourly pay", "Can also work in"]], work: [["Date", "Department", "Hours of work"], []], tasks: [["Task", "Department", "Hours required"], ["Skill needed", "Hours done", "Priority"]], list: [["Name or employee ID", "Status"], ["Department", "Date"]] };
+const columns = kind => `<p class="cols"><span>The file needs these columns:</span> ${COLUMNS[kind][0].map(c => `<b>${c}</b>`).join(" ")}${COLUMNS[kind][1].length ? ` <span>and, if you have them:</span> ${COLUMNS[kind][1].map(c => `<i>${c}</i>`).join(" ")}` : ""}</p>`;
 function uploader(kind, button = "Upload") {
-  return `<form data-form="read" data-expect="${kind}" class="row"><input type="file" name="files" aria-label="Excel or CSV files" accept=".xlsx,.csv,.tsv" multiple required><button class="main" ${off()}>${busy && expect === kind ? "Reading…" : button}</button><a href="/api/template?kind=${kind}">Blank Excel file</a></form>${preview && expect === kind ? check() : ""}`;
+  return `${columns(kind)}<form data-form="read" data-expect="${kind}" class="row"><input type="file" name="files" aria-label="Excel or CSV files" accept=".xlsx,.csv,.tsv" multiple required><button class="main" ${off()}>${busy && expect === kind ? "Reading…" : button}</button><a href="/api/template?kind=${kind}">Blank Excel file</a></form>${preview && expect === kind ? check() : ""}`;
 }
 const workers = () => S.employees.filter(e => e.active);
 const departments = () => [...new Set(workers().map(e => e.department))].sort();
@@ -143,7 +145,7 @@ const often = (word, title, text, done) => `<div class="often"><span class="tag"
 function people() {
   const all = workers(), gone = S.employees.filter(e => !e.active), deps = departments();
   return `<h1>${all.length ? `${plural(all.length, "employee")} in ${plural(deps.length, "department")}` : "Start with your employees: who works where"}</h1>
-  <section class="card stack">${often(all.length ? "One time, change any day" : "One time", "Employee list", all.length ? "Your list is saved. Change it here when somebody joins, leaves or moves to another department." : "Upload the list once. Afterwards you change single people here. Name and department are needed. ID, job role, skills, weekly hours and hourly pay make the plan better.")}
+  <section class="card stack">${often(all.length ? "One time, change any day" : "One time", "Employee list", all.length ? "Your list is saved. Change it here when somebody joins, leaves or moves to another department." : "Upload the list once. Afterwards you change single people here. Name and department are enough to start.")}
     ${all.length ? `<div class="row between"><div class="row"><input id="find" type="search" placeholder="Search a name, role or skill" aria-label="Search employees" value="${esc(find.text)}"><select id="finddep" aria-label="Show department"><option value="">All departments</option>${deps.map(d => `<option ${d === find.dep ? "selected" : ""}>${esc(d)}</option>`).join("")}</select></div>
       <div class="row"><button class="main" data-do="newperson" ${off()}>Add employee</button><a class="button" href="/api/employees/excel">Download as Excel</a></div></div>
     ${editing ? person() : ""}
@@ -152,7 +154,7 @@ function people() {
   ${gone.length ? `<section class="card"><details data-key="gone"><summary>${plural(gone.length, "removed employee")}</summary><div class="scroll"><table>${gone.map(e => `<tr><td>${esc(e.name)}<td>${esc(e.department)}<td class="acts"><button class="link" data-restore="${e.id}" ${off()}>Bring back</button> <button class="link red" data-forever="${e.id}" ${off()}>Delete for good</button></tr>`).join("")}</table></div></details></section>` : ""}
   <section class="card"><details data-key="rules"><summary>Company rules and deleting data</summary><form data-form="rules" class="row" style="margin:.8rem 0;align-items:end"><label>Most hours a week per person<input name="max_week_hours" type="number" min="8" max="60" step="0.5" value="${S.rules.max_week_hours}"></label><label>Extra shifts are paid × <input name="overtime_rate" type="number" min="1" max="3" step="0.05" value="${S.rules.overtime_rate}"></label><button ${off()}>Save rules</button></form>
     <button data-do="wipe" ${off()}>Delete all data of this company</button></details></section>
-  ${all.length && !ready() ? `<div class="row"><button class="main" data-tab="daily">Next: daily uploads</button></div>` : ""}`;
+  ${all.length && !ready() ? `<div class="row"><button class="main" data-tab="daily">Next: the daily page</button></div>` : ""}`;
 }
 function person() {
   const e = editing, deps = departments();
@@ -176,18 +178,16 @@ function daily() {
   if (!c.employees) return `<h1>Save your employees first</h1><p class="soft">Daily attendance and work are checked against your employee list.</p><div><button class="main" data-tab="people">Go to Employees</button></div>`;
   const here = S.attendance.filter(a => a.day === t), days = Object.keys(S.work).sort().reverse(), history = ready();
   const head = !history ? "Add your past work once, then a little every day" : here.length && S.work[t] ? "Today is complete" : "What happened today?";
-  const past = `<section class="card stack">${often(history ? "One time" : "One time, first", "Past work", history ? `Saved from ${day(c.work_from)} to ${day(c.work_to)}. Upload again only to correct old days.` : "The hours of work each department had on past days. The forecast needs at least 35 days: date, department and hours.", history ? "Saved" : "")}
+  const past = `<section class="card stack">${often(history ? "One time" : "One time, first", "Past work", history ? `Saved from ${day(c.work_from)} to ${day(c.work_to)}. Upload again only to correct old days.` : "The hours of work each department had on past days. The forecast needs at least 35 days.", history ? "Saved" : "")}
     ${!history && short.length ? `<p class="warn">${short.map(([d, n]) => `${esc(d)} has ${n} of 35 days`).join(", ")}.</p>` : ""}
     ${history ? `<details ${preview && expect === "work" ? "open" : ""} data-key="past"><summary>Upload past work again</summary><div style="margin-top:.8rem" class="stack">${uploader("work")}</div></details>` : uploader("work")}</section>`;
   return `<h1>${head}</h1>${history ? "" : past}
   ${attendance(here)}
-  <section class="card stack">${often("Every day", "Work of the day", "How many hours of work did each department have? Type it in, or upload a file with one or more days.", S.work[t] ? "Saved for today" : "")}
+  <section class="card stack">${often("Every day", "Work of the day", "How many hours of work did each department have? Type it in and save.", S.work[t] ? "Saved for today" : "")}
     <form data-form="work" class="stack"><div class="fields"><label>Day<input type="date" id="workday" max="${t}" value="${workDay}" required></label>${deps.map(d => `<label>${esc(d)}<input name="${esc(d)}" type="number" min="0" max="20000" step="0.1" inputmode="decimal" placeholder="hours" value="${S.work[workDay]?.[d] ?? ""}"></label>`).join("")}</div><div class="row"><button class="main" ${off()}>Save this day</button></div></form>
-    ${history ? `<details ${preview && expect === "daywork" ? "open" : ""} data-key="daywork"><summary>Upload a file instead</summary><div style="margin-top:.8rem" class="stack"><form data-form="read" data-expect="daywork" class="row"><input type="file" name="files" aria-label="Excel or CSV file" accept=".xlsx,.csv,.tsv" multiple required><button ${off()}>Upload</button><a href="/api/template?kind=work">Blank Excel file</a></form>${preview && expect === "daywork" ? check() : ""}</div></details>` : ""}
-    ${days.length ? `<div class="scroll"><table><tr><th>Newest days${deps.map(d => `<th class="num">${esc(d)}`).join("")}</tr>${days.map(d => `<tr><td class="acts" style="text-align:left">${day(d)}${deps.map(x => `<td class="num">${S.work[d][x] == null ? '<span class="soft">–</span>' : num(S.work[d][x], 1)}`).join("")}</tr>`).join("")}</table></div>` : ""}</section>
-  <section class="card stack">${often("When there are new ones", "Extra tasks", "Jobs on top of the normal work, like a repair. Optional. A new file replaces the open list.")}
-    ${S.tasks.length ? `<div class="scroll"><table><tr><th>Task<th>Department<th>Skill needed<th>Priority<th class="num">Hours left<th></tr>${S.tasks.map(x => `<tr><td>${esc(x.title)}<td>${esc(x.department)}<td>${esc(x.skill)}<td>${esc(x.priority)}<td class="num">${num(x.hours - x.done, 1)}<td class="acts"><button class="link" data-finish="${x.id}" ${off()} aria-label="${esc(x.title)} is done">Done</button></tr>`).join("")}</table></div>` : ""}
-    ${uploader("tasks")}</section>
+    ${history ? `<details ${preview && expect === "daywork" ? "open" : ""} data-key="daywork"><summary>Upload a file instead</summary><div style="margin-top:.8rem" class="stack"><form data-form="read" data-expect="daywork" class="row"><input type="file" name="files" aria-label="Excel or CSV file" accept=".xlsx,.csv,.tsv" multiple required><button ${off()}>Upload</button><a href="/api/template?kind=work">Blank Excel file</a></form>${columns("work")}${preview && expect === "daywork" ? check() : ""}</div></details>` : ""}
+    ${days.length ? `<div class="scroll"><table><tr><th>Newest days${deps.map(d => `<th class="num">${esc(d)}`).join("")}<th></tr>${days.map(d => `<tr><td class="acts" style="text-align:left">${day(d)}${deps.map(x => `<td class="num">${S.work[d][x] == null ? '<span class="soft">–</span>' : num(S.work[d][x], 1)}`).join("")}<td class="acts"><button class="link" data-day="${d}" aria-label="Edit ${day(d)}">Edit</button></tr>`).join("")}</table></div>` : ""}</section>
+  ${tasks(deps)}
   ${history ? past : ""}`;
 }
 function check() {
@@ -200,21 +200,52 @@ function check() {
     <div class="row"><button class="main" data-do="store" ${good ? off() : "disabled"}>${busy ? "Saving…" : "Save " + (["employees", "work", "tasks"].filter(k => preview.counts[k]).map(k => ({ employees: plural(preview.counts[k].rows, "employee"), work: plural(preview.counts[k].rows, "row") + " of daily work", tasks: plural(preview.counts[k].rows, "task") }[k])).join(", ") || "nothing")}</button><button data-do="drop">Cancel</button></div></div>`;
 }
 function attendance(here) {
-  const deps = departments();
+  const deps = departments(), all = workers();
+  return `<section class="card stack">${often("Every day", "Attendance", "Tick who came to work, then save. Saved days can be changed again.", here.length ? "Saved for today" : "")}
+    <div class="row between"><div><strong class="date">${day(tickDay, { weekday: "long", day: "numeric", month: "long", year: "numeric" })}</strong>${tickDay === today() ? ' <span class="soft">today</span>' : ""}</div><label class="inline">Another day <input type="date" id="tickday" value="${tickDay}" max="${today()}"></label></div>
+    <div class="row"><button data-do="allhere" ${off()}>Tick everyone as present</button><span id="tally">${tally()}</span></div>
+    <div class="ticks">${deps.map(d => `<h3>${esc(d)}</h3>${all.filter(e => e.department === d).map(e => `<div class="tick-row" role="radiogroup" aria-label="${esc(e.name)}"><span>${esc(e.name)}${e.role ? ` <span class="small soft">${esc(e.role)}</span>` : ""}</span><span class="seg">${STATES.map(s => `<label class="${s}"><input type="radio" name="t${e.id}" data-tick="${e.id}" value="${s}" ${ticks[e.id] === s ? "checked" : ""}><span>${cap(s)}</span></label>`).join("")}</span></div>`).join("")}`).join("")}</div>
+    <div class="row"><button class="main" data-do="saveticks" ${off()}>Save attendance</button><span id="saved">${savedText()}</span></div>
+    <details data-key="listfile" ${list ? "open" : ""}><summary>Upload a photo or file instead</summary><div class="stack" style="margin-top:.8rem">${listUpload(deps)}</div></details>
+    ${S.attendance.length ? `<div class="scroll"><table><tr><th>Saved days<th>Department<th class="num">Present<th class="num">Late<th class="num">Absent<th class="num">Leave<th></tr>${S.attendance.map(a => `<tr><td class="acts" style="text-align:left">${day(a.day)}<td>${esc(a.department)}<td class="num">${a.present}<td class="num">${a.late}<td class="num">${a.absent}<td class="num">${a.leave}<td class="acts"><button class="link" data-tickday="${a.day}" aria-label="Edit attendance of ${day(a.day)}">Edit</button></tr>`).join("")}</table></div><p class="small soft">With three or more days per department, the plan counts on the share of people who really come.</p>` : ""}</section>`;
+}
+const STATES = ["present", "late", "absent", "leave"], cap = s => s[0].toUpperCase() + s.slice(1);
+function tally() {
+  const v = workers().map(e => ticks[e.id]), open = v.filter(x => !x).length;
+  return STATES.map(s => `<strong>${v.filter(x => x === s).length}</strong> ${s === "leave" ? "on leave" : s}`).join(", ") + (open ? `, <span class="red">${open} not ticked</span>` : "");
+}
+const savedText = () => dirty ? '<span class="red">Not saved yet</span>' : Object.keys(S.ticks).length ? '<span class="green">✓ Saved</span>' : "";
+async function readTicks() { S.ticks = await api("/attendance?day=" + tickDay); ticks = { ...S.ticks }; dirty = false; }
+function goDay(d) { if (busy || d > today()) return draw(); if (dirty && !confirm("The ticks of this day are not saved. Leave them?")) return draw(); tickDay = d; doing(readTicks); }
+
+// ---------------------------------------------------------------- extra tasks, typed by hand
+const LEVELS = ["urgent", "high", "medium", "low"];
+function tasks(deps) {
+  return `<section class="card stack">${often("When there are new ones", "Extra tasks", "Jobs on top of the normal work, like a repair. Type them in, then change the hours left as the work goes on.")}
+    ${S.tasks.length ? `<div class="scroll"><table id="tasklist"><tr><th>Task<th>Department<th>Skill needed<th>Priority<th>Hours left<th></tr>${S.tasks.map(x => `<tr><td>${esc(x.title)}<td>${esc(x.department)}<td>${esc(x.skill)}<td>${cap(x.priority)}<td><input class="short" type="number" min="0" max="20000" step="0.5" value="${+(x.hours - x.done).toFixed(2)}" data-left="${x.id}" aria-label="Hours left for ${esc(x.title)}" ${off()}><td class="acts"><button class="link green" data-task="done|${x.id}" ${off()} aria-label="${esc(x.title)} is done">Done</button> <button class="link" data-edittask="${x.id}" aria-label="Edit ${esc(x.title)}">Edit</button> <button class="link red" data-task="remove|${x.id}" ${off()} aria-label="Remove ${esc(x.title)}">Remove</button></tr>`).join("")}</table></div>` : ""}
+    <form data-form="task" class="person" id="task"><h3>${task.id ? "Edit task" : "New task"}</h3><div class="fields"><label>What has to be done?<input name="title" required maxlength="160" value="${esc(task.title)}" placeholder="Repair lobby lights"></label>
+      <label>Department<select name="department" required><option value="">Choose</option>${deps.map(d => `<option ${d === task.department ? "selected" : ""}>${esc(d)}</option>`).join("")}</select></label>
+      <label>Hours left<input name="left" type="number" min="0.5" max="20000" step="0.5" required value="${task.left ?? ""}"></label>
+      <label>Skill needed<input name="skill" maxlength="80" list="skills" value="${esc(task.skill)}" placeholder="none"></label>
+      <label>Priority<select name="priority">${LEVELS.map(l => `<option value="${l}" ${l === (task.priority || "medium") ? "selected" : ""}>${cap(l)}</option>`).join("")}</select></label></div>
+      <datalist id="skills">${[...new Set(workers().flatMap(e => e.skills.split(",").map(s => s.trim()).filter(Boolean)))].map(s => `<option value="${esc(s)}">`).join("")}</datalist>
+      <div class="row"><button class="main" ${off()}>${task.id ? "Save changes" : "Add task"}</button>${task.id ? '<button type="button" data-do="closetask">Cancel</button>' : ""}</div></form>
+    ${S.finished.length ? `<details data-key="finished"><summary>${plural(S.finished.length, "finished task")}</summary><table>${S.finished.map(x => `<tr><td>${esc(x.title)}<td>${esc(x.department)}<td class="acts"><button class="link" data-task="open|${x.id}" ${off()}>Open again</button></tr>`).join("")}</table></details>` : ""}
+    <details data-key="taskfile" ${preview && expect === "tasks" ? "open" : ""}><summary>Upload a file instead</summary><div class="stack" style="margin-top:.8rem">${uploader("tasks")}<p class="small soft">A file replaces the list of open tasks.</p></div></details></section>`;
+}
+function listUpload(deps) {
   const open = list && list.people.some(p => !p.status), differs = list && (!list.department_ok || list.people.some(p => p.date !== listForm.calendar));
-  return `<section class="card stack">${often("Every day", "Attendance", "Who came to work? Upload a photo of the paper list, or an Excel or CSV file. The date is compared with the calendar date, and the names with your employees.", here.length ? "Saved for " + here.map(a => a.department).join(", ") : "")}
-    <form data-form="list" class="row" style="align-items:end"><label>Calendar date<input type="date" id="calendar" value="${listForm.calendar}" required></label>
+  return `<form data-form="list" class="row" style="align-items:end"><label>Calendar date<input type="date" id="calendar" value="${listForm.calendar}" required></label>
       <label>Department<select id="department"><option value="">All (Excel or CSV only)</option>${deps.map(d => `<option ${d === listForm.department ? "selected" : ""}>${esc(d)}</option>`).join("")}</select></label>
       <label>File or photo<input type="file" id="listfile" accept="image/*,.xlsx,.csv" required></label><button class="main" ${off()}>${busy ? "Reading…" : "Read the list"}</button></form>
-    <p class="small soft">A photo is sent to the AI provider to be read. It is not stored here. No list yet? <a href="/api/attendance/template?day=${listForm.calendar}">Download one for ${day(listForm.calendar)} with all names</a>.</p>
+    ${columns("list")}<p class="small soft">A photo is sent to the AI provider to be read. It is not stored here. No list yet? <a href="/api/attendance/template?day=${listForm.calendar}">Download one for ${day(listForm.calendar)} with all names</a>.</p>
     ${list ? `<div class="stack"><p class="${list.date_ok ? "fine" : "warn"}">${esc(list.date_message)}</p>${list.department_message ? `<p class="${list.department_ok ? "fine" : "warn"}">${esc(list.department_message)}</p>` : ""}
       ${list.notes.length ? `<ul class="small soft">${list.notes.map(n => `<li>${esc(n)}</li>`).join("")}</ul>` : ""}
       <div class="scroll" style="max-height:26rem"><table><tr><th>On the list<th>Employee<th>Date<th>Status</tr>${list.people.slice(0, 400).map((p, i) => `<tr><td>${esc(p.name)}${p.clear ? "" : ' <span class="red small">hard to read</span>'}<td>${p.how === "new" || p.how === "similar" ? `<select data-who="${i}" aria-label="Employee for ${esc(p.name)}"><option value="">New employee in ${esc(p.department)}</option>${staffOptions(p)}</select>` : esc(p.known_as)}<td><input type="date" data-date="${i}" value="${p.date}" aria-label="Date for ${esc(p.name)}"><td><select data-status="${i}" aria-label="Status of ${esc(p.name)}"><option value="">Choose</option>${["present", "late", "absent", "leave"].map(s => `<option value="${s}" ${s === p.status ? "selected" : ""}>${s[0].toUpperCase() + s.slice(1)}</option>`).join("")}</select></tr>`).join("")}</table></div>
       ${list.people.length > 400 ? `<p class="soft">and ${list.people.length - 400} more rows</p>` : ""}
       ${differs ? `<label class="tick"><input type="checkbox" id="accept">I checked it. Save it although the date or department is different.</label>` : ""}
       ${open ? `<p class="warn">Choose a status for everyone first.</p>` : ""}
-      <div class="row"><button class="main" data-do="savelist" ${open ? "disabled" : off()}>Save ${plural(list.people.length, "row")}${(n => n ? `, register ${plural(n, "new employee")}` : "")(list.people.filter(p => !p.employee_id).length)}</button><button data-do="droplist">Cancel</button></div></div>` : ""}
-    ${S.attendance.length ? `<div class="scroll"><table><tr><th>Saved lists<th>Department<th class="num">Present<th class="num">Late<th class="num">Absent<th class="num">Leave</tr>${S.attendance.map(a => `<tr><td class="acts" style="text-align:left">${day(a.day)}<td>${esc(a.department)}<td class="num">${a.present}<td class="num">${a.late}<td class="num">${a.absent}<td class="num">${a.leave}</tr>`).join("")}</table></div><p class="small soft">With three or more days per department, the plan counts on the share of people who really come.</p>` : ""}</section>`;
+      <div class="row"><button class="main" data-do="savelist" ${open ? "disabled" : off()}>Save ${plural(list.people.length, "row")}${(n => n ? `, register ${plural(n, "new employee")}` : "")(list.people.filter(p => !p.employee_id).length)}</button><button data-do="droplist">Cancel</button></div></div>` : ""}`;
 }
 function staffOptions(p) { return (p.options || []).map(o => `<option value="${o.id}" ${o.id === p.employee_id ? "selected" : ""}>${esc(o.name)}</option>`).join(""); }
 
@@ -322,6 +353,7 @@ const FORMS = {
   read: (d, f) => { files = [...f.querySelector("input[type=file]").files]; fix = {}; expect = f.dataset.expect; preview = null; doing(async () => { preview = await send(false); }); },
   rules: d => doing(async () => { await api("/rules", "PUT", { max_week_hours: +d.max_week_hours, overtime_rate: +d.overtime_rate }); await load(); say("Rules saved. Start the agents again to use them."); }),
   person: (d, f) => { const id = editing.id, body = { ...d, hours: +d.hours, pay: d.pay ? +d.pay : null, also: [...f.querySelectorAll("[name=also]:checked")].map(x => x.value) }; editing = { ...editing, ...body }; doing(async () => { await api("/employees" + (id ? "/" + id : ""), id ? "PUT" : "POST", body); editing = null; view = cell = null; await load(); say(id ? "Changes saved." : `${d.name} was added.`); }); },
+  task: d => { const id = task.id; task = { ...task, ...d }; doing(async () => { await api("/tasks" + (id ? "/" + id : ""), id ? "PUT" : "POST", { ...d, left: +d.left }); task = {}; view = cell = null; await load(); say(id ? "Changes saved." : "Task added."); }); },
   work: (d) => { const hours = Object.fromEntries(Object.entries(d).filter(([, v]) => v !== "").map(([k, v]) => [k, +v])); if (!Object.keys(hours).length) return say("Type the hours for at least one department.", true); doing(async () => { await api("/work", "POST", { day: workDay, hours }); view = cell = null; await load(); say(`Work of ${day(workDay)} saved.`); }); },
   list: () => { const file = $("#listfile").files[0]; listForm.calendar = $("#calendar").value; listForm.department = $("#department").value; doing(async () => { const f = new FormData(); list = null; f.append("file", await small(file), file.name); f.append("calendar", listForm.calendar); f.append("department", listForm.department); list = await api("/attendance/read", "POST", f); }); },
   ask: () => question($("#question").value.trim()),
@@ -333,6 +365,8 @@ const DO = {
   logout: () => { doing(async () => { await api("/logout", "POST"); reset(); S = { me: null }; form = "login"; }); },
   keep: () => { S = { me: null }; form = "signup"; draw(); },
   store: () => doing(async () => { const first = !ready(); await send(true); preview = null; files = []; view = cell = null; await load(); if (first && tab === "people" && S.counts.employees) tab = "daily"; say("Saved."); }),
+  allhere: () => { for (const e of workers()) ticks[e.id] = "present"; dirty = true; draw(); }, closetask: () => { task = {}; draw(); },
+  saveticks: () => { const people = workers().filter(e => ticks[e.id]).map(e => ({ name: e.name, number: "", status: ticks[e.id], date: tickDay, department: e.department, employee_id: e.id })); if (!people.length) return say("Tick at least one person.", true); doing(async () => { await api("/attendance/save", "POST", { calendar: tickDay, department_ok: true, people }); dirty = false; await load(); say(`Attendance of ${day(tickDay)} saved.`); }); },
   newperson: () => { editing = {}; draw(); $("#person input")?.focus(); $("#person")?.scrollIntoView({ block: "center" }); }, closeperson: () => { editing = null; draw(); },
   drop: () => { preview = null; draw(); }, droplist: () => { list = null; draw(); },
   savelist: () => { const accept = !!$("#accept")?.checked; doing(async () => { const r = await api("/attendance/save", "POST", { calendar: listForm.calendar, department_ok: list.department_ok, accept, people: list.people.map(({ name, number, status, date, department, employee_id }) => ({ name, number, status, date, department, employee_id })) }); list = null; await load(); say(`Saved.${r.new.length ? ` ${plural(r.new.length, "new employee")} registered.` : ""}`); }); },
@@ -340,7 +374,7 @@ const DO = {
   run: () => doing(async () => { await api("/run", "POST"); view = openPlan = null; await load(); }),
 };
 function leave() { guest = false; history.replaceState(null, "", "/"); }
-function reset() { editing = preview = list = cell = view = openPlan = null; files = []; talk = []; }
+function reset() { ticks = {}; dirty = false; task = {}; editing = preview = list = cell = view = openPlan = null; files = []; talk = []; }
 const execute = async id => { await api(`/plans/${id}/execute`, "POST"); openPlan = +id; view = +id; await load(); };
 document.addEventListener("submit", e => { const f = e.target.dataset.form; if (f) { e.preventDefault(); FORMS[f](Object.fromEntries(new FormData(e.target)), e.target); } });
 document.addEventListener("click", e => {
@@ -355,7 +389,10 @@ document.addEventListener("click", e => {
   else if (d.remove) { const x = S.employees.find(x => x.id == d.remove); if (confirm(`Remove ${x.name}? The person leaves the plans, and the attendance history is kept. You can bring the person back.`)) doing(async () => { const r = await api("/employees/" + d.remove, "DELETE"); editing = null; await load(); say(`${x.name} was removed.${r.open_shifts ? ` ${plural(r.open_shifts, "saved shift")} now open. Start the agents again for a new plan.` : ""}`); }); }
   else if (d.restore) doing(async () => { await api(`/employees/${d.restore}/restore`, "POST"); await load(); say("Back in the list."); });
   else if (d.forever) { const x = S.employees.find(x => x.id == d.forever); if (confirm(`Delete ${x.name} and the whole attendance history of this person? This cannot be undone.`)) doing(async () => { await api(`/employees/${d.forever}?forever=true`, "DELETE"); await load(); say("Deleted."); }); }
-  else if (d.finish) doing(async () => { await api(`/tasks/${d.finish}/done`, "POST"); await load(); say("Task done."); });
+  else if (d.task) { const [what, id] = d.task.split("|"); if (what !== "remove" || confirm("Remove this task?")) doing(async () => { await api(`/tasks/${id}/${what}`, "POST"); if (task.id == id) task = {}; await load(); say({ done: "Task done.", open: "The task is open again.", remove: "Task removed." }[what]); }); }
+  else if (d.edittask) { const x = S.tasks.find(x => x.id == d.edittask); task = { ...x, left: +(x.hours - x.done).toFixed(2) }; draw(); $("#task").scrollIntoView({ block: "center" }); $("#task input").focus({ preventScroll: true }); }
+  else if (d.day) { workDay = d.day; draw(); $("#workday").scrollIntoView({ block: "center" }); }
+  else if (d.tickday) { goDay(d.tickday); $(".date")?.scrollIntoView({ block: "center" }); }
   else if (d.exec) doing(() => execute(d.exec));
   else if (d.open) { openPlan = +d.open; draw(); $("#shifts").scrollIntoView({ behavior: "smooth" }); }
 });
@@ -363,6 +400,9 @@ document.addEventListener("change", e => {
   const t = e.target, d = t.dataset;
   if (t.id === "view") { view = t.value === "now" ? "now" : +t.value; draw(); }
   else if (t.id === "calendar" && t.value) { listForm.calendar = t.value; if (list) list = null; if (!$("#listfile").files.length) draw(); }
+  else if (d.tick) { ticks[d.tick] = t.value; dirty = true; $("#tally").innerHTML = tally(); $("#saved").innerHTML = savedText(); }
+  else if (t.id === "tickday" && t.value) goDay(t.value);
+  else if (d.left) { const x = S.tasks.find(x => x.id == d.left), left = +t.value; if (t.value === "" || left < 0) return draw(); doing(async () => { if (left === 0) await api(`/tasks/${x.id}/done`, "POST"); else await api("/tasks/" + x.id, "PUT", { title: x.title, department: x.department, skill: x.skill, priority: x.priority, left }); await load(); say(left ? "Hours left saved." : "Task done."); }); }
   else if (t.id === "workday" && t.value) { workDay = t.value; draw(); }
   else if (t.id === "finddep") { find.dep = t.value; filterPeople(); }
   else if (t.id === "department") listForm.department = t.value;

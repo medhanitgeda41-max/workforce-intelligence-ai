@@ -334,7 +334,7 @@ def test_work_typed_by_hand_and_tasks(ready):
     s = state(ready)
     assert s["work"][today] == {"Front Desk": 70, "Housekeeping": 99.5} and s["counts"]["work_days"] == 282
     assert ready.post("/api/work", json={"day": today, "hours": {"Nowhere": 5}}).status_code == 422
-    assert ready.post("/api/work", json={"day": (date.today() + timedelta(days=1)).isoformat(), "hours": {"Front Desk": 5}}).status_code == 422
+    assert ready.post("/api/work", json={"day": (date.today() + timedelta(days=2)).isoformat(), "hours": {"Front Desk": 5}}).status_code == 422
     ready.post(f"/api/tasks/{s['tasks'][0]['id']}/done")
     assert state(ready)["counts"]["tasks"] == 2
 
@@ -359,3 +359,25 @@ def test_one_column_per_department(ready):
 def test_empty_cells_stay_empty():
     t = U.read_sheets(U.book([("Employees", ["Name", "Team"], [["Amal", ""], ["=1+1", "x"]], None)]))[0]
     assert [r for _, r in t["rows"]] == [["Amal", None], ["'=1+1", "x"]]
+
+
+def test_tasks_are_typed_and_changed(ready, new):
+    form = {"title": "Paint the hall", "department": "Maintenance", "left": 9, "priority": "high"}
+    assert ready.post("/api/tasks", json=form).status_code == 200
+    t = next(x for x in state(ready)["tasks"] if x["title"] == "Paint the hall")
+    ready.put(f"/api/tasks/{t['id']}", json={**form, "left": 4, "skill": "Electrical"})
+    t = next(x for x in state(ready)["tasks"] if x["id"] == t["id"])
+    assert t["hours"] - t["done"] == 4 and t["skill"] == "Electrical"
+    assert ready.post("/api/tasks", json={**form, "department": "Nowhere"}).status_code == 422
+    assert new().put(f"/api/tasks/{t['id']}", json=form).status_code == 404
+    for what, n in (("done", 3), ("open", 4), ("remove", 3)):
+        ready.post(f"/api/tasks/{t['id']}/{what}")
+        assert state(ready)["counts"]["tasks"] == n
+
+
+def test_attendance_is_ticked_and_changed(ready):
+    e, day = state(ready)["employees"][0], date.today().isoformat()
+    tick = lambda s, d=day: ready.post("/api/attendance/save", json={"calendar": d, "department_ok": True, "people": [{"name": e["name"], "status": s, "date": d, "department": e["department"], "employee_id": e["id"]}]})
+    tick("present"), tick("late")
+    assert ready.get(f"/api/attendance?day={day}").json() == {str(e["id"]): "late"}
+    assert tick("present", (date.today() + timedelta(days=2)).isoformat()).status_code == 422
